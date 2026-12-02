@@ -18,8 +18,10 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -368,6 +370,7 @@ func runTokenMigrationCompatibilityTest(t *testing.T, db *gorm.DB, dialect strin
 	if migratedToken.AutoGroups != "" {
 		t.Fatalf("expected legacy token to inherit global Auto groups, got %q", migratedToken.AutoGroups)
 	}
+	assert.False(t, migratedToken.AllowUserQuotaQuery)
 
 	inserted := model.Token{
 		UserId:             8,
@@ -461,6 +464,91 @@ func TestGetAllTokensMasksKeyInResponse(t *testing.T) {
 	if strings.Contains(recorder.Body.String(), token.Key) {
 		t.Fatalf("list response leaked raw token key: %s", recorder.Body.String())
 	}
+}
+
+func TestTokenOwnerQuotaPermission(t *testing.T) {
+	previousRedis, previousClient := common.RedisEnabled, common.RDB
+	t.Cleanup(func() { common.RedisEnabled, common.RDB = previousRedis, previousClient })
+	user := setupTokenAutoGroupsControllerTest(t)
+	db := model.DB
+	require.NoError(t, db.Model(user).Updates(map[string]any{"quota": 950, "used_quota": 50}).Error)
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	router.GET("/api/usage/token/", middleware.TokenAuthReadOnly(), GetTokenUsage)
+
+	for _, tc := range []struct {
+		name       string
+		permission *bool
+		want       bool
+	}{
+		{"default", nil, true}, {"opt-out", common.GetPointer(false), false},
+	} {
+		body := map[string]any{"name": tc.name, "remain_quota": 100, "expired_time": -1}
+		if tc.permission != nil {
+			body["allow_user_quota_query"] = *tc.permission
+		}
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, user.Id)
+		AddToken(ctx)
+		require.True(t, decodeAPIResponse(t, recorder).Success)
+		var created model.Token
+		require.NoError(t, db.Where("name = ?", tc.name).First(&created).Error)
+		assert.Equal(t, tc.want, created.AllowUserQuotaQuery)
+	}
+
+	var key model.Token
+	require.NoError(t, db.Where("name = ?", "default").First(&key).Error)
+	edit := func(owner int, path string, permission *bool) bool {
+		body := map[string]any{"id": key.Id, "name": key.Name, "expired_time": -1, "remain_quota": 100, "status": common.TokenStatusEnabled}
+		if permission != nil {
+			body["allow_user_quota_query"] = *permission
+		}
+		ctx, w := newAuthenticatedContext(t, http.MethodPut, path, body, owner)
+		UpdateToken(ctx)
+		return decodeAPIResponse(t, w).Success
+	}
+	require.True(t, edit(user.Id, "/api/token/", nil))
+	require.True(t, edit(user.Id, "/api/token/?status_only=true", common.GetPointer(false)))
+	require.False(t, edit(user.Id+1, "/api/token/", common.GetPointer(false)))
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	common.RDB, common.RedisEnabled = client, true
+	req := httptest.NewRequest(http.MethodGet, "/api/usage/token/?user_id=999999", nil)
+	req.Header.Set("Authorization", "Bearer sk-"+key.Key)
+	req.RemoteAddr = "192.0.2.10:3000"
+	read := func(status int) map[string]any {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, status, w.Code)
+		var response struct {
+			Data map[string]any `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+		return response.Data
+	}
+	data := read(http.StatusOK)
+	assert.Equal(t, float64(100), data["total_available"])
+	assert.Equal(t, map[string]any{"total_available": float64(950), "total_used": float64(50)}, data["user_quota"])
+	// A cached grant must never outlive a committed revocation.
+	require.NoError(t, db.Model(&key).Update("allow_user_quota_query", false).Error)
+	assert.NotContains(t, read(http.StatusOK), "user_quota")
+	require.True(t, edit(user.Id, "/api/token/", common.GetPointer(false)))
+	assert.NotContains(t, read(http.StatusOK), "user_quota")
+	require.True(t, edit(user.Id, "/api/token/", common.GetPointer(true)))
+	require.NoError(t, db.Model(&key).Update("allow_ips", "192.0.2.0/24").Error)
+	assert.Contains(t, read(http.StatusOK), "user_quota")
+	req.RemoteAddr = "198.51.100.1:3000"
+	req.Header.Set("X-Forwarded-For", "192.0.2.10")
+	assert.Empty(t, read(http.StatusForbidden))
+	req.RemoteAddr = "192.0.2.10:3000"
+	require.NoError(t, db.Model(&key).Updates(map[string]any{"status": common.TokenStatusExhausted, "remain_quota": 0}).Error)
+	assert.Contains(t, read(http.StatusOK), "user_quota")
+	require.NoError(t, db.Model(&key).Update("expired_time", common.GetTimestamp()-1).Error)
+	data = read(http.StatusOK)
+	assert.Contains(t, data, "total_available")
+	assert.NotContains(t, data, "user_quota")
+	require.NoError(t, db.Model(&key).Update("status", common.TokenStatusDisabled).Error)
+	assert.Empty(t, read(http.StatusUnauthorized))
 }
 
 func TestSearchTokensMasksKeyInResponse(t *testing.T) {

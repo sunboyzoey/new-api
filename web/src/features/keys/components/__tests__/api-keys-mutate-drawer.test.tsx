@@ -231,10 +231,27 @@ describe('API keys mutate drawer Auto group integration', () => {
     expect(createdPayloads.length).toBe(2)
     expect(createdPayloads[0]?.name).toBe('batch')
     for (const payload of createdPayloads) {
+      expect(payload.allow_user_quota_query).toBe(true)
       expect(payload.group).toBe('auto')
       expect(payload.auto_groups).toEqual([])
       expect(payload.cross_group_retry).toBe(true)
     }
+  })
+
+  test('saves an explicit quota query opt-out from Advanced Settings', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer()
+    fireEvent.click(findButton('Advanced Settings', true))
+    const toggle = screen.getByRole('switch', {
+      name: 'Allow querying user quota',
+    })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    changeInput(getControlByLabel('Name'), 'private-wallet')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]?.allow_user_quota_query).toBe(false)
   })
 
   test('preserves an unsaved custom order and mode after Auto to ordinary to Auto changes', async () => {

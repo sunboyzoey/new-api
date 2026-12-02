@@ -36,7 +36,7 @@ func channelBalanceSystem(channel *model.Channel) string {
 	return system
 }
 
-// fetchUpstreamBalance uses only the channel API key. New API returns key quota;
+// fetchUpstreamBalance uses only the channel API key. New API may also share wallet quota;
 // Sub2API returns the available wallet, key quota, or subscription headroom.
 func fetchUpstreamBalance(channel *model.Channel) (float64, error) {
 	base, err := url.Parse(strings.TrimSpace(channel.GetBaseURL()))
@@ -96,6 +96,9 @@ func fetchUpstreamBalance(channel *model.Channel) (float64, error) {
 				Object    string   `json:"object"`
 				Available *float64 `json:"total_available"`
 				Unlimited *bool    `json:"unlimited_quota"`
+				UserQuota *struct {
+					Available *float64 `json:"total_available"`
+				} `json:"user_quota"`
 			} `json:"data"`
 		}
 		if err := get("/api/usage/token/", &usage); err != nil {
@@ -104,7 +107,17 @@ func fetchUpstreamBalance(channel *model.Channel) (float64, error) {
 		if !usage.Code || usage.Data.Object != "token_usage" || usage.Data.Unlimited == nil || usage.Data.Available == nil {
 			return 0, errors.New("invalid New API token quota response")
 		}
-		if *usage.Data.Unlimited {
+		remaining := *usage.Data.Available
+		if owner := usage.Data.UserQuota; owner != nil {
+			if owner.Available == nil {
+				return 0, errors.New("invalid New API user quota response")
+			}
+			if *usage.Data.Unlimited {
+				remaining = *owner.Available
+			} else {
+				remaining = min(remaining, *owner.Available)
+			}
+		} else if *usage.Data.Unlimited {
 			return unlimitedUpstreamBalance, nil
 		}
 		var status struct {
@@ -119,7 +132,7 @@ func fetchUpstreamBalance(channel *model.Channel) (float64, error) {
 		if !status.Success || status.Data.QuotaPerUnit <= 0 || math.IsNaN(status.Data.QuotaPerUnit) || math.IsInf(status.Data.QuotaPerUnit, 0) {
 			return 0, errors.New("invalid New API quota conversion rate")
 		}
-		balance = *usage.Data.Available / status.Data.QuotaPerUnit
+		balance = remaining / status.Data.QuotaPerUnit
 	case "sub2api":
 		var usage struct {
 			Valid        *bool          `json:"isValid"`

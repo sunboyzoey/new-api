@@ -31,6 +31,9 @@ func TestUpstreamBalanceQueries(t *testing.T) {
 	}{
 		{name: "New API key quota uses upstream conversion", system: "newapi", body: `{"code":true,"data":{"object":"token_usage","total_available":2500000,"unlimited_quota":false}}`, status: `{"success":true,"data":{"quota_per_unit":1000000}}`, want: 2.5},
 		{name: "New API unlimited", system: "newapi", body: `{"code":true,"data":{"object":"token_usage","total_available":0,"unlimited_quota":true}}`, want: -1},
+		{name: "New API unlimited key with wallet", system: "newapi", body: `{"code":true,"data":{"object":"token_usage","total_available":0,"unlimited_quota":true,"user_quota":{"total_available":1500}}}`, status: `{"success":true,"data":{"quota_per_unit":1000}}`, want: 1.5},
+		{name: "New API wallet exhausted before key", system: "newapi", body: `{"code":true,"data":{"object":"token_usage","total_available":3000,"unlimited_quota":false,"user_quota":{"total_available":0}}}`, status: `{"success":true,"data":{"quota_per_unit":1000}}`, want: 0},
+		{name: "New API key limits wallet", system: "newapi", body: `{"code":true,"data":{"object":"token_usage","total_available":500,"unlimited_quota":false,"user_quota":{"total_available":1500}}}`, status: `{"success":true,"data":{"quota_per_unit":1000}}`, want: 0.5},
 		{name: "New API rejects error envelope", system: "newapi", body: `{"success":false,"message":"test-secret"}`, fail: true},
 		{name: "New API rejects missing quota", system: "newapi", body: `{"code":true,"data":{"object":"token_usage","unlimited_quota":false}}`, fail: true},
 		{name: "New API rejects zero conversion", system: "newapi", body: `{"code":true,"data":{"object":"token_usage","total_available":25,"unlimited_quota":false}}`, status: `{"success":true,"data":{"quota_per_unit":0}}`, fail: true},

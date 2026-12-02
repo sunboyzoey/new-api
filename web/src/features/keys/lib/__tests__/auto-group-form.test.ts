@@ -54,6 +54,21 @@ const baseApiKey: ApiKey = {
 }
 
 describe('API key Auto group form mapping', () => {
+  test('shares account quota on new keys and preserves the permission on edit', () => {
+    expect(
+      transformFormDataToPayload(getApiKeyFormDefaultValues(false))
+        .allow_user_quota_query
+    ).toBe(true)
+    for (const permission of [undefined, false, true]) {
+      const values = transformApiKeyToFormDefaults({
+        ...baseApiKey,
+        allow_user_quota_query: permission,
+      })
+      expect(transformFormDataToPayload(values).allow_user_quota_query).toBe(
+        permission ?? false
+      )
+    }
+  })
   test('treats legacy token responses without auto_groups as inheritance', () => {
     const legacyApiKey: Record<string, unknown> = { ...baseApiKey }
     delete legacyApiKey.auto_groups
