@@ -181,6 +181,7 @@ test('retains all pricing inputs and switches inside an expanded rule', async ()
     'Cache read price',
     'Cache create price',
     'Cache create (1h) price',
+    'Cache create (12h) price',
     'Image input price',
     'Image cache input price',
     'Image output price',

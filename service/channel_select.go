@@ -337,9 +337,14 @@ type ChannelSelectError struct {
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
 	constraints := GetChannelConstraints(c)
 	owner := common.GetContextKeyInt(c, constant.ContextKeyResponsesOwnerChannel)
+	toolBound := c.GetBool("responses_tool_owner_bound")
+	historyName := "previous_response_id"
+	if toolBound {
+		historyName = "tool call history"
+	}
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		if owner > 0 && pin.ChannelId != owner {
-			return nil, "", &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: types.ErrorCodeInvalidRequest, Message: "previous_response_id is unavailable on the specified channel"}
+			return nil, "", &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: types.ErrorCodeInvalidRequest, Message: historyName + " is unavailable on the specified channel"}
 		}
 		for _, lost := range overridden {
 			logger.LogWarn(c, fmt.Sprintf(
@@ -361,13 +366,16 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
-		return channel, "", nil
+		if !toolBound {
+			return channel, "", nil
+		}
+		// Even an explicit pin cannot restore a tool owner's revoked group or model access.
 	}
 
 	usingGroup := retry.TokenGroup
 	var channel *model.Channel
 	var selectGroup string
-	if retry.GetRetry() == 0 {
+	if retry.GetRetry() == 0 || toolBound {
 		preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup)
 		if owner > 0 {
 			preferredChannelID, found = owner, true
@@ -400,7 +408,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				}
 			}
 			if !affinityUsable && owner > 0 {
-				return nil, "", &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: types.ErrorCodeInvalidRequest, Message: "previous_response_id is unavailable for this group and model"}
+				return nil, "", &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: types.ErrorCodeInvalidRequest, Message: historyName + " is unavailable for this group and model"}
 			}
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
 				ClearCurrentChannelAffinityCache(c)
@@ -429,6 +437,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
 			}
+		}
+		if retry.RequestPath == "/v1/responses" {
+			channel = responsesFirstHop(c, retry, channel, constraints.Filters)
 		}
 	}
 	if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {

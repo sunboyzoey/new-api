@@ -40,6 +40,18 @@ func joinPaths(absolutePath, relativePath string) string {
 func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	channelRoute := apiRouter.Group("/channel")
 	channelRoute.Use(middleware.AdminAuth())
+	handlePermissionRoute(channelRoute, http.MethodGet, "/:id/intelligence-schedules", authz.ChannelOperate,
+		middleware.DisableCache(), controller.GetChannelIntelligenceSchedules)
+	handlePermissionRoute(channelRoute, http.MethodPut, "/:id/intelligence-schedules", authz.ChannelOperate,
+		middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.SaveChannelIntelligenceSchedule)
+	handlePermissionRoute(channelRoute, http.MethodDelete, "/:id/intelligence-schedules/:rule_id", authz.ChannelOperate,
+		middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.DeleteChannelIntelligenceSchedule)
+	handlePermissionRoute(channelRoute, http.MethodPost, "/:id/intelligence-tests", authz.ChannelOperate,
+		middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.StartChannelIntelligenceTest)
+	handlePermissionRoute(channelRoute, http.MethodGet, "/:id/intelligence-tests", authz.ChannelOperate,
+		middleware.DisableCache(), controller.GetChannelIntelligenceHistory)
+	handlePermissionRoute(channelRoute, http.MethodGet, "/:id/intelligence-tests/:test_id", authz.ChannelOperate,
+		middleware.DisableCache(), controller.GetChannelIntelligenceResult)
 
 	channelRoute.POST("/:id/key",
 		middleware.RootAuth(),

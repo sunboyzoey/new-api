@@ -102,6 +102,8 @@ export const STATIC_I18N_KEYS = [
   // Image cache billing and legacy price conversion.
   'Image cache input price',
   'Image Cache',
+  'Cache create (12h) price',
+  'Cache Write (12h)',
   'Per-token (deprecated)',
   'Per-request (deprecated)',
   'This model already uses an expression.',

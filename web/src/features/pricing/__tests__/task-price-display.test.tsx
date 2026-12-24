@@ -20,7 +20,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, cleanup, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, assert, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import {
@@ -99,6 +99,51 @@ const model: PricingModel = {
   },
 }
 const clients: QueryClient[] = []
+
+it('shows waived writes for a free group and retains the model rates for a paid group', () => {
+  const client = new QueryClient()
+  clients.push(client)
+  const groups = { standard: 1, paid: 1 }
+  render(
+    <QueryClientProvider client={client}>
+      <ModelDetailsContent
+        model={{
+          ...model,
+          model_name: 'gpt-test',
+          billing_usage_schema: undefined,
+          billing_expr: 'tier("short", p * 5 + cr * 1 + cc * 10 + cc12h * 20)',
+          enable_groups: Object.keys(groups),
+          cache_write_free_groups: ['standard'],
+        }}
+        groupRatio={groups}
+        usableGroup={{
+          standard: { desc: '', ratio: 1 },
+          paid: { desc: '', ratio: 1 },
+        }}
+        endpointMap={{}}
+        autoGroups={[]}
+        priceRate={1}
+        usdExchangeRate={1}
+        tokenUnit='M'
+      />
+    </QueryClientProvider>
+  )
+  const section = screen.getByText('Pricing by Group').closest('section')
+  assert(section)
+  const tables = within(section).getAllByRole('table')
+  expect(tables).toHaveLength(2)
+  expect(
+    within(tables[0])
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent)
+  ).toEqual(expect.arrayContaining(['$5', '$1', '$0', '$0']))
+  expect(within(tables[0]).getAllByText('$0')).toHaveLength(2)
+  expect(
+    within(tables[1])
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent)
+  ).toEqual(expect.arrayContaining(['$5', '$1', '$10', '$20']))
+})
 
 it('shows nested task conditions and prices in detail and group tables without ambiguous log matches', () => {
   vi.spyOn(api, 'get').mockResolvedValue({ data: { data: { groups: [] } } })

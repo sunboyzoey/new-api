@@ -54,7 +54,7 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 		return fmt.Errorf("expected Claude stream responses, got %T", result.Value)
 	}
 	for _, resp := range claudeResponses {
-		helper.ClaudeData(c, *resp)
+		helper.PublicClaudeData(c, info, *resp)
 	}
 	return nil
 }
@@ -74,7 +74,7 @@ func handleGeminiFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 	if err != nil {
 		return err
 	}
-	return sendGeminiStreamResults(c, results)
+	return sendGeminiStreamResults(c, info, results)
 }
 
 func chatToGeminiStreamState(info *relaycommon.RelayInfo, streamResponse *dto.ChatCompletionsStreamResponse) (*relayconvert.ResponseStreamState, error) {
@@ -100,7 +100,7 @@ func chatToGeminiStreamState(info *relaycommon.RelayInfo, streamResponse *dto.Ch
 	return state, nil
 }
 
-func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResult) error {
+func sendGeminiStreamResults(c *gin.Context, info *relaycommon.RelayInfo, results []relayconvert.ResponseResult) error {
 	for _, result := range results {
 		geminiResponse, ok := result.Value.(*dto.GeminiChatResponse)
 		if !ok {
@@ -114,7 +114,7 @@ func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResu
 			logger.LogError(c, "failed to marshal gemini response: "+err.Error())
 			return err
 		}
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(data)})
+		c.Render(-1, common.CustomEvent{Data: "data: " + string(service.FilterPublicCacheWriteUsage(info, data))})
 		_ = helper.FlushWriter(c)
 	}
 	return nil
@@ -199,7 +199,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		if info.ShouldIncludeUsage && !containStreamUsage {
 			response := helper.GenerateFinalUsageResponse(responseId, createAt, model, *usage)
 			response.SetSystemFingerprint(systemFingerprint)
-			helper.ObjectData(c, response)
+			helper.PublicObjectData(c, info, response)
 		}
 		helper.Done(c)
 
@@ -223,7 +223,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			return
 		}
 		for _, resp := range claudeResponses {
-			_ = helper.ClaudeData(c, *resp)
+			_ = helper.PublicClaudeData(c, info, *resp)
 		}
 		info.ClaudeConvertInfo.Done = true
 
@@ -246,7 +246,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			common.SysLog("error converting final Gemini stream response: " + err.Error())
 			return
 		}
-		if err := sendGeminiStreamResults(c, results); err != nil {
+		if err := sendGeminiStreamResults(c, info, results); err != nil {
 			common.SysLog("error sending final Gemini stream response: " + err.Error())
 			return
 		}
@@ -256,7 +256,7 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			common.SysLog("error finalizing Gemini stream response: " + err.Error())
 			return
 		}
-		if err := sendGeminiStreamResults(c, results); err != nil {
+		if err := sendGeminiStreamResults(c, info, results); err != nil {
 			common.SysLog("error sending finalized Gemini stream response: " + err.Error())
 		}
 	}

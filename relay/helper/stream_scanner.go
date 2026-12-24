@@ -231,13 +231,36 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 		sr := newStreamResult(info.StreamStatus)
-		for data := range dataChan {
+		defer sr.CancelFlush()
+		for {
+			var data string
+			var scheduled func()
+			select {
+			case value, ok := <-dataChan:
+				if !ok {
+					return
+				}
+				data = value
+			case <-sr.flushDue:
+				scheduled = sr.flush
+				sr.CancelFlush()
+			}
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
 				ExtendWriteDeadline(c)
-				dataHandler(data, sr)
+				if scheduled == nil {
+					dataHandler(data, sr)
+				} else {
+					select {
+					case <-ctx.Done():
+					case <-stopChan:
+					case <-c.Request.Context().Done():
+					default:
+						scheduled()
+					}
+				}
 			}()
 			if sr.IsStopped() {
 				return

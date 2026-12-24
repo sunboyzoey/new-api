@@ -178,6 +178,11 @@ func NormalizeResponsesRetryError(err *types.NewAPIError) *types.NewAPIError {
 	code := strings.ToLower(fmt.Sprint(wire.Code))
 	kind := strings.ToLower(wire.Type)
 	status := err.StatusCode
+	// CPA can report temporarily unavailable credentials while every eligible
+	// account is cooling down. Preserve the availability error and its deadline.
+	if status == http.StatusServiceUnavailable && (code == "auth_unavailable" || code == "service_unavailable") {
+		return err
+	}
 	permanent := status == http.StatusUnauthorized || status == http.StatusForbidden || kind == "authentication_error" || kind == "permission_error" ||
 		code == "thinking_signature_invalid" || code == "invalid_encrypted_content" ||
 		code == "invalid_api_key" || code == "auth_unavailable" || code == "upstream_authentication_required" || code == "context_length_exceeded" || code == "context_too_large" || code == "previous_response_not_found"
@@ -195,6 +200,7 @@ func NormalizeResponsesRetryError(err *types.NewAPIError) *types.NewAPIError {
 	}
 	if status == http.StatusTooManyRequests || code == "rate_limit_exceeded" || code == "rate_limit_error" || code == "turn_rate_limit_exceeded" || kind == "rate_limit_error" {
 		normalized := types.WithOpenAIError(wire, http.StatusTooManyRequests)
+		normalized.RetryAfter = err.RetryAfter
 		if types.IsSkipRetryError(err) {
 			types.ErrOptionWithSkipRetry()(normalized)
 		}
@@ -219,6 +225,11 @@ func NormalizeResponsesRetryError(err *types.NewAPIError) *types.NewAPIError {
 		options := []types.NewAPIErrorOptions{}
 		if types.IsSkipRetryError(err) {
 			options = append(options, types.ErrOptionWithSkipRetry())
+		}
+		if status == http.StatusServiceUnavailable && err.RetryAfter != "" {
+			normalized := types.WithOpenAIError(wire, status, options...)
+			normalized.RetryAfter = err.RetryAfter
+			return normalized
 		}
 		return types.WithOpenAIError(wire, http.StatusBadGateway, options...)
 	}

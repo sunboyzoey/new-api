@@ -127,6 +127,82 @@ describe('usage facts billing details', () => {
   })
   const queryClients: QueryClient[] = []
 
+  test.each<
+    Pick<LogOtherData, 'cache_write_billing' | 'free_cache_write_tokens'>
+  >([
+    { cache_write_billing: 'free' },
+    { cache_write_billing: 'free', free_cache_write_tokens: 200 },
+    { free_cache_write_tokens: 200 },
+  ])(
+    'shows free writes %j without changing input length or displaying the model write price',
+    (policy) => {
+      queryClients.push(
+        renderDetails(
+          {
+            billing_mode: 'tiered_expr',
+            expr_b64: btoa(
+              'tier("standard", p * 4 + cr * 1 + cc * 20 + cc12h * 40)'
+            ),
+            matched_tier: 'standard',
+            cache_tokens:
+              policy.cache_write_billing === 'free' &&
+              !policy.free_cache_write_tokens
+                ? 1000
+                : 800,
+            cache_write_tokens: 400,
+            ...policy,
+          },
+          1000
+        )
+      )
+      expect(rowValue('Input Tokens')).toBe('1,000')
+      expect(rowValue('Cache Write')).toBe('400')
+      if (policy.free_cache_write_tokens) {
+        expect(rowValue('Free cache write tokens')).toBe('200')
+      } else {
+        expect(
+          screen.queryByText('Free cache write tokens')
+        ).not.toBeInTheDocument()
+      }
+      expect(screen.queryByText('$20/M')).not.toBeInTheDocument()
+      expect(screen.queryByText('$20.0000')).not.toBeInTheDocument()
+      expect(screen.queryAllByText(/\$40(?:\.0+)?(?:\/M)?$/)).toHaveLength(0)
+    }
+  )
+
+  test('shows the configured model write price for a selected group', () => {
+    queryClients.push(
+      renderDetails(
+        {
+          billing_mode: 'tiered_expr',
+          expr_b64: btoa('tier("standard", p * 4 + cc * 20 + cc12h * 40)'),
+          matched_tier: 'standard',
+          cache_write_billing: 'model',
+          billing_tokens: { cc: 240, cc12h: 160 },
+          cache_write_tokens: 400,
+        },
+        1000
+      )
+    )
+    expect(rowValue('Input Tokens')).toBe('1,000')
+    expect(
+      screen
+        .getAllByText('Cache Write')
+        .some((label) => label.nextElementSibling?.textContent === '400')
+    ).toBe(true)
+    expect(screen.getAllByText(/\$20(?:\.0+)?\/M/).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/\$40(?:\.0+)?\/M/).length).toBeGreaterThan(0)
+    const billable = within(
+      screen.getByRole('group', { name: 'Billable token breakdown' })
+    )
+    expect(
+      billable.getByText('Cache Write (12h)').nextElementSibling
+    ).toHaveTextContent('160')
+    expect(
+      screen.queryByText('Free cache write tokens')
+    ).not.toBeInTheDocument()
+  })
+
   test('shows actual billable image and cache tokens while retaining the aggregate cache count', () => {
     queryClients.push(
       renderDetails(

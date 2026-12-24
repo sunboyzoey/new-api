@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting"
@@ -31,6 +32,63 @@ type RequestPolicySnapshot struct {
 	TextKeywords    []string
 	AutoDisable     bool
 	Options         map[string]string
+	// Nil until a database override exists. An explicitly disabled policy still overrides the environment.
+	ResponsesFirstEventCanary *ResponsesFirstEventCanaryConfig
+}
+
+const ResponsesFirstEventCanaryOptionKey = "ResponsesFirstEventCanary"
+
+type ResponsesFirstEventCanaryConfig struct {
+	Enabled             bool  `json:"enabled"`
+	UserID              int   `json:"user_id"`
+	AllUsers            bool  `json:"all_users,omitempty"`
+	ChannelID           int   `json:"channel_id"`
+	Percent             int   `json:"percent"`
+	DeadlineSeconds     int64 `json:"deadline_seconds"`
+	ProgressIdleSeconds int64 `json:"progress_idle_seconds,omitempty"`
+	InitialBufferMS     int   `json:"initial_buffer_ms,omitempty"`
+	InitialBufferBytes  int   `json:"initial_buffer_bytes,omitempty"`
+}
+
+func (c ResponsesFirstEventCanaryConfig) ValidInitialBuffer() bool {
+	return (c.InitialBufferMS == 0 && c.InitialBufferBytes == 0) ||
+		(c.InitialBufferMS > 0 && c.InitialBufferMS <= 1000 && c.InitialBufferBytes > 0 && c.InitialBufferBytes <= 64<<10)
+}
+
+func parseResponsesFirstEventCanary(value string) (*ResponsesFirstEventCanaryConfig, error) {
+	var fields map[string]json.RawMessage
+	if err := common.UnmarshalJsonStr(value, &fields); err != nil {
+		return nil, fmt.Errorf("%s: %w", ResponsesFirstEventCanaryOptionKey, err)
+	}
+	for key, field := range fields {
+		if string(field) == "null" {
+			return nil, fmt.Errorf("%s: %s cannot be null", ResponsesFirstEventCanaryOptionKey, key)
+		}
+		switch key {
+		case "enabled", "user_id", "all_users", "channel_id", "percent", "deadline_seconds", "progress_idle_seconds", "initial_buffer_ms", "initial_buffer_bytes":
+		default:
+			return nil, fmt.Errorf("%s: unknown field %q", ResponsesFirstEventCanaryOptionKey, key)
+		}
+	}
+	if _, exists := fields["enabled"]; !exists {
+		return nil, fmt.Errorf("%s: enabled is required", ResponsesFirstEventCanaryOptionKey)
+	}
+	config := ResponsesFirstEventCanaryConfig{DeadlineSeconds: 150}
+	if err := common.UnmarshalJsonStr(value, &config); err != nil {
+		return nil, fmt.Errorf("%s: %w", ResponsesFirstEventCanaryOptionKey, err)
+	}
+	if config.UserID < 0 || config.ChannelID < 0 || config.Percent < 0 || config.Percent > 100 ||
+		config.DeadlineSeconds <= 0 || config.DeadlineSeconds > math.MaxInt64/int64(time.Second) ||
+		config.ProgressIdleSeconds < 0 || config.ProgressIdleSeconds > math.MaxInt64/int64(time.Second) {
+		return nil, fmt.Errorf("%s: invalid user_id, channel_id, percent, deadline_seconds or progress_idle_seconds", ResponsesFirstEventCanaryOptionKey)
+	}
+	if config.Enabled && ((config.UserID > 0) == config.AllUsers || config.ChannelID == 0 || config.Percent == 0) {
+		return nil, fmt.Errorf("%s: select either a user_id or all_users, and specify a positive channel_id and percent", ResponsesFirstEventCanaryOptionKey)
+	}
+	if !config.ValidInitialBuffer() {
+		return nil, fmt.Errorf("%s: set both initial_buffer_ms (1-1000) and initial_buffer_bytes (1-65536), or leave both zero", ResponsesFirstEventCanaryOptionKey)
+	}
+	return &config, nil
 }
 
 var requestPolicySnapshot atomic.Pointer[RequestPolicySnapshot]
@@ -65,6 +123,9 @@ func requestPolicyDefaultOptions() map[string]string {
 }
 
 func IsRequestPolicyOption(key string) bool {
+	if key == ResponsesFirstEventCanaryOptionKey {
+		return true
+	}
 	if strings.HasPrefix(key, "channel_affinity_setting.") {
 		return true
 	}
@@ -98,6 +159,13 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 	}
 	maps.Copy(raw, options)
 	snapshot := &RequestPolicySnapshot{Options: raw}
+	if value, exists := raw[ResponsesFirstEventCanaryOptionKey]; exists {
+		canary, err := parseResponsesFirstEventCanary(value)
+		if err != nil {
+			return nil, err
+		}
+		snapshot.ResponsesFirstEventCanary = canary
+	}
 	affinityFields := map[string]string{}
 	for key, value := range raw {
 		if field, ok := strings.CutPrefix(key, "channel_affinity_setting."); ok {

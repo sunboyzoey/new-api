@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,9 +15,52 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestChatStreamDisconnectClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cancel     bool
+		writeFails bool
+		status     int
+		code       string
+	}{
+		{"downstream request cancelled", true, false, 499, "client_disconnected"},
+		{"downstream write failed", false, true, 499, "client_disconnected"},
+		{"upstream ended without terminal", false, false, http.StatusBadGateway, "server_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dest http.ResponseWriter = httptest.NewRecorder()
+			if tc.writeFails {
+				dest = disconnectedResponsesWriter{httptest.NewRecorder()}
+			}
+			c, _ := gin.CreateTestContext(dest)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", nil)
+			if tc.cancel {
+				cancel()
+			}
+			w := &chatAttemptWriter{ResponseWriter: c.Writer, public: &chatPublicStream{}}
+			info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
+			if tc.writeFails {
+				_, err := w.WriteString("data: " + `{"choices":[{"delta":{"content":"hello"}}]}` + "\n\n")
+				require.Error(t, err)
+			}
+			apiErr := w.finish(c, info, nil, nil)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, tc.status, apiErr.StatusCode)
+			assert.Equal(t, tc.code, string(apiErr.GetErrorCode()))
+			assert.Equal(t, tc.status == 499, types.IsSkipRetryError(apiErr))
+			outcome := info.StreamStatus.OutcomeSnapshot()
+			assert.Equal(t, tc.status, outcome.ErrorStatus)
+			assert.Equal(t, tc.code, outcome.ErrorCode)
+		})
+	}
+}
 
 func TestChatStreamRetryMatchesWirePrefix(t *testing.T) {
 	for _, tc := range []struct {

@@ -45,6 +45,7 @@ import {
   type ComponentProps,
   type ReactNode,
   useEffect,
+  useId,
   useState,
   useMemo,
   useCallback,
@@ -105,6 +106,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useHiddenClickUnlock } from '@/hooks/use-hidden-click-unlock'
@@ -299,6 +301,8 @@ const SENSITIVE_FORM_FIELDS = [
   'thinking_to_content',
   'proxy',
   'balance_system',
+  'cache_write_billing_groups',
+  'cache_write_billing_models',
   'http_protocol',
   'http2_connection_shards',
   'pass_through_body_enabled',
@@ -407,6 +411,7 @@ export function ChannelMutateDrawer({
   currentRow,
 }: ChannelMutateDrawerProps) {
   const { t } = useTranslation()
+  const cacheWriteSwitchId = useId()
   const queryClient = useQueryClient()
   const { setOpen } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
@@ -4692,6 +4697,40 @@ export function ChannelMutateDrawer({
                 <BalanceSystemSetting
                   control={form.control}
                   disabled={sensitiveLocked}
+                />
+                <FormField
+                  control={form.control}
+                  name='cache_write_billing_groups'
+                  render={({ field }) => (
+                    <FormItem>
+                      <SettingsSwitchField
+                        controlId={cacheWriteSwitchId}
+                        label={t('Set cache write billing by group')}
+                        description={t(
+                          'For OpenAI usage, selected routing groups use model pricing for cache writes. Cache writes are free in all other groups. Turn off to use model pricing for every group.'
+                        )}
+                        checked={field.value != null}
+                        onCheckedChange={(enabled) =>
+                          field.onChange(enabled ? [] : null)
+                        }
+                        disabled={sensitiveLocked || isSubmitting}
+                      />
+                      {field.value != null && (
+                        <MultiSelect
+                          options={groupOptions}
+                          selected={field.value}
+                          onChange={field.onChange}
+                          placeholder={t(
+                            'Select groups billed for cache writes'
+                          )}
+                          disabled={
+                            sensitiveLocked || isSubmitting || isLoadingGroups
+                          }
+                        />
+                      )}
+                      <FormMessage />
+                    </FormItem>
+                  )}
                 />
                 {proxyFields}
                 {httpProtocolFields}

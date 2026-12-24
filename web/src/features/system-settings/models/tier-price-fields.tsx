@@ -141,7 +141,9 @@ export function TierPriceFields(props: TierPriceFieldsProps) {
       key={variable.key}
       currency={props.currency}
       label={
-        variable.key === 'cc' && props.prices.cc1h !== undefined
+        variable.key === 'cc' &&
+        props.prices.cc1h !== undefined &&
+        props.prices.cc12h === undefined
           ? t('Cache Creation (5m)')
           : t(variable.label)
       }

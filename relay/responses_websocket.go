@@ -96,7 +96,9 @@ type responsesWSSession struct {
 	nextEventIndex int
 	workers        sync.WaitGroup
 
-	clientWriteMu sync.Mutex
+	clientWriteMu   sync.Mutex
+	hideCacheWrites bool // guarded by clientWriteMu, including between requests
+
 	targetWriteMu sync.Mutex
 	connectionMu  sync.Mutex
 	target        *websocket.Conn
@@ -193,9 +195,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		s.clientWriteMu.Lock()
 		s.stateMu.Lock()
 		if outgoing != nil {
-			if err := s.client.SetWriteDeadline(time.Now().Add(responsesWSWriteTimeout)); err != nil {
-				state.closeAfter = true
-			} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
+			if err := s.writeClientLocked(outgoing.kind, outgoing.body); err != nil {
 				state.closeAfter = true
 			}
 		}
@@ -363,6 +363,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		}
 	}
 
+	s.clientWriteMu.Lock()
+	s.hideCacheWrites = service.CacheWritesWaivedForGroup(info)
+	s.clientWriteMu.Unlock()
 	accumulator := service.NewResponsesUsageAccumulator(info)
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
@@ -709,6 +712,13 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 func (s *responsesWSSession) writeClient(kind int, message []byte) error {
 	s.clientWriteMu.Lock()
 	defer s.clientWriteMu.Unlock()
+	return s.writeClientLocked(kind, message)
+}
+
+func (s *responsesWSSession) writeClientLocked(kind int, message []byte) error {
+	if s.hideCacheWrites {
+		message = service.OmitCacheWriteUsageFields(message)
+	}
 	if err := s.client.SetWriteDeadline(time.Now().Add(responsesWSWriteTimeout)); err != nil {
 		return err
 	}

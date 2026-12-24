@@ -32,7 +32,14 @@ func MarkResponsesStreamCommit(c *gin.Context, event *dto.ResponsesStreamRespons
 	if c.GetBool("responses_content_delivered") {
 		return
 	}
-	commit := responsesStreamCommit{EventType: "other", Reason: reason, BufferedBytes: bufferedBytes, EventBytes: eventBytes}
+	commit := describeResponsesStreamEvent(event)
+	commit.Reason, commit.BufferedBytes, commit.EventBytes = reason, bufferedBytes, eventBytes
+	c.Set(responsesStreamCommitKey, commit)
+	c.Set("responses_content_delivered", true)
+}
+
+func describeResponsesStreamEvent(event *dto.ResponsesStreamResponse) responsesStreamCommit {
+	commit := responsesStreamCommit{EventType: "other"}
 	switch event.Type {
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done",
 		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
@@ -72,8 +79,38 @@ func MarkResponsesStreamCommit(c *gin.Context, event *dto.ResponsesStreamRespons
 			commit.observeOutput(&event.Response.Output[i])
 		}
 	}
-	c.Set(responsesStreamCommitKey, commit)
-	c.Set("responses_content_delivered", true)
+	return commit
+}
+
+// ResponsesBusinessEvent reports visible content or a public tool event.
+// Lifecycle and empty reasoning/message shells can commit a stream for routing
+// purposes without delivering business output.
+func ResponsesBusinessEvent(event *dto.ResponsesStreamResponse) bool {
+	switch event.Type {
+	case "response.created", "response.queued", "response.in_progress",
+		"response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
+		return false
+	case "response.refusal.delta", "response.audio_transcript.delta", "response.audio.delta":
+		return event.Delta != ""
+	case "response.content_part.added", "response.content_part.done":
+		return event.Part != nil && event.Part.Text != "" &&
+			(event.Part.Type == "output_text" || event.Part.Type == "reasoning_text" || event.Part.Type == "summary_text")
+	case dto.ResponsesOutputTypeItemAdded, dto.ResponsesOutputTypeItemDone:
+		if event.Item != nil {
+			switch event.Item.Type {
+			case "mcp_list_tools", "mcp_approval_request", "mcp_approval_response", "computer_call_output",
+				"local_shell_call_output", "shell_call_output", "apply_patch_call_output":
+				return true
+			}
+		}
+	case "response.image_generation_call.in_progress", "response.image_generation_call.generating",
+		"response.image_generation_call.partial_image", "response.image_generation_call.completed",
+		"response.code_interpreter_call_code.delta", "response.code_interpreter_call_code.done",
+		"response.mcp_list_tools.in_progress", "response.mcp_list_tools.completed", "response.mcp_list_tools.failed":
+		return true
+	}
+	content := describeResponsesStreamEvent(event)
+	return content.EventType != "other" && (content.HasOutputText || content.HasReasoningText || content.HasToolCall)
 }
 
 func (commit *responsesStreamCommit) observeOutput(item *dto.ResponsesOutput) string {

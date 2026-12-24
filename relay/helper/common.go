@@ -1,15 +1,20 @@
 package helper
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -60,6 +65,10 @@ func SetEventStreamHeaders(c *gin.Context) {
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
+	return PublicClaudeData(c, nil, resp)
+}
+
+func PublicClaudeData(c *gin.Context, info *relaycommon.RelayInfo, resp dto.ClaudeResponse) error {
 	if requestContextDone(c) {
 		return nil
 	}
@@ -69,7 +78,7 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 		common.SysError("error marshalling stream response: " + err.Error())
 	} else {
 		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
+		c.Render(-1, common.CustomEvent{Data: "data: " + string(service.FilterPublicCacheWriteUsage(info, jsonData))})
 	}
 	_ = FlushWriter(c)
 	return nil
@@ -85,6 +94,18 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
 	_ = FlushWriter(c)
 }
 
+// PublicResponseChunkData applies the routing group's usage policy at the
+// SSE write boundary, after accounting and replay have observed the frame.
+func PublicResponseChunkData(c *gin.Context, info *relaycommon.RelayInfo, resp dto.ResponsesStreamResponse, data string) error {
+	if service.CacheWritesWaivedForGroup(info) {
+		raw := common.StringToByteSlice(data)
+		if public := service.OmitCacheWriteUsageFields(raw); !bytes.Equal(public, raw) {
+			data = string(public)
+		}
+	}
+	return ResponseChunkData(c, resp, data)
+}
+
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
@@ -96,20 +117,143 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 	if resp.Type != "" {
 		frame = "event: " + resp.Type + "\n" + frame
 	}
+	return writeResponsesFrame(c, nativeResponsesEvent, resp.Type, data, frame)
+}
+
+// WriteTaskResponsesFrame writes the whole plugin event or heartbeat in one
+// operation while preserving the plugin's FlushWriter error contract.
+func WriteTaskResponsesFrame(c *gin.Context, eventType, data string) error {
+	if eventType == "" && data == "" {
+		return writeResponsesFrame(c, taskResponsesFrame, "", "", ": PING\n")
+	}
+	return writeResponsesFrame(c, taskResponsesFrame, eventType, data, "event: "+eventType+"\ndata: "+data+"\n\n")
+}
+
+type responsesFrameSource uint8
+
+const (
+	nativeResponsesEvent responsesFrameSource = iota
+	nativeResponsesPing
+	taskResponsesFrame
+)
+
+// Gin's own Flush delegates to the underlying http.Flusher after committing
+// headers. A successful Write has already committed them. Custom Gin writers
+// can buffer output in Flush, even when they also expose Unwrap.
+var nativeGinWriterType = reflect.TypeOf(new(gin.Context).Copy().Writer)
+
+func writeResponsesFrame(c *gin.Context, source responsesFrameSource, eventType, data, frame string) (err error) {
+	tracker := ResponsesDownstreamFlushFor(c)
+	ping := source == nativeResponsesPing || source == taskResponsesFrame && eventType == "" && data == ""
+	voidFlush := source != nativeResponsesEvent
+	issue := "write_error"
+	flushing := false
+	if tracker != nil {
+		defer func() {
+			if issue != "" {
+				tracker.ObserveIssue(ping, issue)
+			}
+			if r := recover(); r != nil {
+				if voidFlush && flushing {
+					// FlushWriter recovers flush panics.
+					err = fmt.Errorf("flush panic recovered: %v", r)
+					return
+				}
+				panic(r)
+			}
+		}()
+	}
 	n, err := c.Writer.Write([]byte(frame))
 	if err != nil {
+		if source == nativeResponsesPing {
+			return fmt.Errorf("write ping data failed: %w", err)
+		}
 		return err
 	}
-	if n != len(frame) {
-		return io.ErrShortWrite
+	short := n != len(frame)
+	issue = "flush_error"
+	if short {
+		issue = "short_write"
+		if !voidFlush {
+			return io.ErrShortWrite
+		}
 	}
-	// Gin's Flush method has no error return. Reach the underlying writer's
-	// FlushError when available, retaining the normal Flusher fallback.
-	var writer http.ResponseWriter = c.Writer
+	flushing = true
+	if voidFlush {
+		if tracker == nil {
+			return FlushWriter(c)
+		}
+		if requestContextDone(c) {
+			return fmt.Errorf("request context done: %w", c.Request.Context().Err())
+		}
+	}
+
+	checked, err := flushResponsesTransport(c.Writer, voidFlush)
+	if source == nativeResponsesEvent && (eventType == "response.completed" || eventType == "response.done") {
+		c.Set("responses_tool_terminal_delivered", checked && err == nil)
+	}
+	if tracker != nil && !short {
+		switch {
+		case errors.Is(err, http.ErrNotSupported), err == nil && !checked:
+			issue = "unknown"
+		case err == nil:
+			issue = ""
+			if ping {
+				tracker.ObservePing(time.Now())
+			} else {
+				tracker.ObserveEvent(time.Now(), eventType, data)
+			}
+		}
+	}
+	if voidFlush {
+		return nil // The original http.Flusher did not expose this error.
+	}
+	return err
+}
+
+// FlushResponseBody flushes using the writer's existing semantics. A buffered
+// transport with no error result cannot attest that a completed item was sent.
+func FlushResponseBody(c *gin.Context) bool {
+	if c == nil || c.Writer == nil {
+		return false
+	}
+	checked, err := flushResponsesTransport(c.Writer, true)
+	return err == nil && checked && !requestContextDone(c)
+}
+
+// flushResponsesTransport reports whether the single flush operation had an
+// error result. A void Flush still runs, but cannot confirm delivery.
+func flushResponsesTransport(writer http.ResponseWriter, voidFlush bool) (bool, error) {
+	// Native events previously unwrapped the outer Gin writer once. For
+	// FlushWriter callers keep the actual wrapper's Flush, except native Gin.
+	provesFrame := true
 	if unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter }); ok {
-		writer = unwrapper.Unwrap()
+		nativeGin := reflect.TypeOf(writer) == nativeGinWriterType
+		if !voidFlush {
+			// The original event target bypassed this wrapper's own Flush.
+			// Its complete Write may still be buffered there.
+			provesFrame = nativeGin
+			writer = unwrapper.Unwrap()
+		} else if nativeGin {
+			inner := unwrapper.Unwrap()
+			if _, flushable := inner.(http.Flusher); flushable {
+				writer = inner
+			}
+		}
 	}
-	return http.NewResponseController(writer).Flush()
+	for {
+		switch w := writer.(type) {
+		case interface{ FlushError() error }:
+			return provesFrame, w.FlushError()
+		case http.Flusher:
+			w.Flush()
+			return false, nil
+		case interface{ Unwrap() http.ResponseWriter }:
+			writer = w.Unwrap()
+		default:
+			return false, http.NewResponseController(writer).Flush()
+		}
+	}
 }
 
 func StringData(c *gin.Context, str string) error {
@@ -136,13 +280,16 @@ func PingData(c *gin.Context) error {
 
 	// A comment only needs a line terminator. A blank line after a standalone
 	// comment is misread as an empty JSON event by older OpenAI SDK decoders.
-	if _, err := c.Writer.Write([]byte(": PING\n")); err != nil {
-		return fmt.Errorf("write ping data failed: %w", err)
-	}
-	return FlushWriter(c)
+	return writeResponsesFrame(c, nativeResponsesPing, "", "", ": PING\n")
 }
 
 func ObjectData(c *gin.Context, object any) error {
+	return PublicObjectData(c, nil, object)
+}
+
+// PublicObjectData applies the selected channel's usage policy to the encoded
+// SSE data, keeping the original object available for stream state and billing.
+func PublicObjectData(c *gin.Context, info *relaycommon.RelayInfo, object any) error {
 	if object == nil {
 		return errors.New("object is nil")
 	}
@@ -150,7 +297,7 @@ func ObjectData(c *gin.Context, object any) error {
 	if err != nil {
 		return fmt.Errorf("error marshalling object: %w", err)
 	}
-	return StringData(c, string(jsonData))
+	return StringData(c, string(service.FilterPublicCacheWriteUsage(info, jsonData)))
 }
 
 func Done(c *gin.Context) {

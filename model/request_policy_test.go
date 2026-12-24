@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"os"
@@ -74,6 +75,37 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, db.Raw(query).Scan(&version).Error)
 			t.Logf("database version: %s", version)
+			const key = ResponsesFirstEventCanaryOptionKey
+			const enabled = `{"enabled":true,"channel_id":143,"user_id":9,"percent":5,"deadline_seconds":180}`
+			assert.Nil(t, CurrentRequestPolicy().ResponsesFirstEventCanary)
+			require.NoError(t, UpdateOption(key, enabled))
+			pinned := CurrentRequestPolicy().ResponsesFirstEventCanary
+			require.NotNil(t, pinned)
+			assert.Equal(t, ResponsesFirstEventCanaryConfig{Enabled: true, ChannelID: 143, UserID: 9, Percent: 5, DeadlineSeconds: 180}, *pinned)
+			for _, bad := range []string{
+				`{}`, `{"enabled":null}`, `{"enabled":true,"channel_id":143,"percent":5}`,
+				`{"enabled":true,"user_id":9,"channel_id":143,"percent":101}`,
+				`{"enabled":true,"user_id":9,"channel_id":143,"percent":5,"deadline_seconds":9223372037}`,
+				`{"enabled":true,"user_id":9,"channel_id":143,"percent":5,"progress_idle_seconds":-1}`,
+				`{"enabled":true,"user_id":9,"channel_id":143,"percent":5,"progress_idle_seconds":9223372037}`,
+			} {
+				require.Error(t, UpdateOption(key, bad))
+				assert.Same(t, pinned, CurrentRequestPolicy().ResponsesFirstEventCanary)
+			}
+			var canaryRow Option
+			require.NoError(t, db.Where(map[string]any{"key": key}).First(&canaryRow).Error)
+			assert.Equal(t, enabled, canaryRow.Value)
+			require.NoError(t, db.Model(&canaryRow).Update("value", "{").Error)
+			loadOptionsFromDatabase()
+			assert.Equal(t, pinned, CurrentRequestPolicy().ResponsesFirstEventCanary, "keep the last effective policy on invalid reload")
+			require.NoError(t, db.Model(&canaryRow).Update("value", `{"enabled":false}`).Error)
+			loadOptionsFromDatabase()
+			require.NotNil(t, CurrentRequestPolicy().ResponsesFirstEventCanary)
+			assert.False(t, CurrentRequestPolicy().ResponsesFirstEventCanary.Enabled)
+			assert.True(t, pinned.Enabled, "policy captured by an ongoing request is immutable")
+			require.NoError(t, db.Delete(&canaryRow).Error)
+			loadOptionsFromDatabase()
+			assert.Nil(t, CurrentRequestPolicy().ResponsesFirstEventCanary, "removing the override restores environment fallback")
 			rules := `[{"name":"session","model_regex":[".*"],"key_sources":[{"type":"request_header","key":"X-Session"}],"ttl_seconds":0,"skip_retry_on_failure":false,"include_using_group":false,"param_override_template":{"temperature":0},"future_field":{"enabled":false}}]`
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"RetryTimes": "2", "channel_affinity_setting.rules": rules}))
 			assert.Equal(t, 2, CurrentRequestPolicy().RetryTimes)
@@ -117,6 +149,28 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "2", option.Value)
 			loadOptionsFromDatabase()
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode, "a failed save keeps the persisted global mode")
+		})
+	}
+}
+
+func TestResponsesInitialBufferConfig(t *testing.T) {
+	for _, tc := range []struct {
+		ms, bytes int
+		valid     bool
+	}{
+		{0, 0, true}, {25, 256, true}, {1000, 65536, true},
+		{10, 0, false}, {0, 8, false}, {-10, 32, false}, {10, -1, false}, {1001, 128, false}, {10, 65537, false},
+	} {
+		t.Run(fmt.Sprintf("%dms_%dbytes", tc.ms, tc.bytes), func(t *testing.T) {
+			raw := fmt.Sprintf(`{"enabled":true,"user_id":1,"channel_id":143,"percent":1,"initial_buffer_ms":%d,"initial_buffer_bytes":%d}`, tc.ms, tc.bytes)
+			config, err := parseResponsesFirstEventCanary(raw)
+			if !tc.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.ms, config.InitialBufferMS)
+			require.Equal(t, tc.bytes, config.InitialBufferBytes)
 		})
 	}
 }

@@ -96,7 +96,8 @@ type RelayInfo struct {
 	EarlyAckDeadline time.Time
 	FirstTextTime    time.Time
 	// ResponsesRetryManaged lets the router own final failure emission.
-	ResponsesRetryManaged bool
+	ResponsesRetryManaged       bool
+	ResponsesFirstEventDeadline *ResponsesFirstEventDeadline
 	// ResponsesExternalTool marks an effective outbound tool that can change external state.
 	ResponsesExternalTool bool
 	ResponsePreviousAlias string
@@ -312,6 +313,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 
 	channelSetting, ok := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
 	if ok {
+		channelSetting.CacheWriteBillingGroups = channelSetting.CacheWriteGroupsForModel(info.OriginModelName)
 		channelMeta.ChannelSetting = channelSetting
 	}
 

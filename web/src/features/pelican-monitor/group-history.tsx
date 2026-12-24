@@ -58,10 +58,12 @@ export function TestStatus(props: { status?: PelicanResult['status'] }) {
 export function GroupTestDisclosure({
   group,
   defaultExpanded = false,
+  collapsedPreview,
   children,
 }: {
   group: GroupSummary
   defaultExpanded?: boolean
+  collapsedPreview?: ReactNode
   children?: ReactNode
 }) {
   const { t, i18n } = useTranslation()
@@ -102,8 +104,13 @@ export function GroupTestDisclosure({
                       dateTime={new Date(result.started_at).toISOString()}
                       className='text-muted-foreground text-xs font-normal'
                     >
-                      {t('Last Tested')} ·{' '}
-                      {new Date(result.started_at).toLocaleString(locale)}
+                      {result.history
+                        ? t('Display updated: {{time}}', {
+                            time: new Date(result.started_at).toLocaleString(
+                              locale
+                            ),
+                          })
+                        : `${t('Last Tested')} · ${new Date(result.started_at).toLocaleString(locale)}`}
                     </time>
                   )}
                 </span>
@@ -129,6 +136,9 @@ export function GroupTestDisclosure({
             </>
           )}
         </AccordionContent>
+        {!expanded.includes(group.id) && collapsedPreview != null && (
+          <div className='px-4 pb-5 sm:px-6'>{collapsedPreview}</div>
+        )}
       </AccordionItem>
     </Accordion>
   )
@@ -182,8 +192,8 @@ function GroupHistory(props: { target: string; group: string }) {
             variant='outline'
             disabled={!query.data.has_more}
             onClick={() => {
-              const last = rows.at(-1)
-              if (last) setCursors((items) => [...items, last.id])
+              const next = query.data.next_before ?? rows.at(-1)?.id
+              if (next) setCursors((items) => [...items, next])
             }}
           >
             {t('Next')}
@@ -230,8 +240,32 @@ export function PelicanResultCard(props: { result: PelicanResult }) {
   const documentHtml = row.html?.startsWith(previewHead)
     ? previewHead + previewPolicy + row.html.slice(previewHead.length)
     : undefined
+  let preview
+  if (documentHtml) {
+    preview = (
+      <iframe
+        title={t('Pelican bicycle HTML animation')}
+        sandbox=''
+        referrerPolicy='no-referrer'
+        loading='lazy'
+        srcDoc={documentHtml}
+        className={drawingPreviewClass}
+      />
+    )
+  } else if (row.svg) {
+    preview = (
+      <img
+        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(row.svg)}`}
+        alt={t('Pelican bicycle SVG drawing')}
+        loading='lazy'
+        decoding='async'
+        className={drawingPreviewClass}
+      />
+    )
+  }
   return (
     <DrawingCard
+      preview={preview}
       model={row.model}
       group={row.group}
       timestamp={row.started_at}
@@ -246,6 +280,21 @@ export function PelicanResultCard(props: { result: PelicanResult }) {
         </>
       }
     >
+      {row.history && (
+        <div className='text-muted-foreground space-y-1 text-xs'>
+          <p>
+            {t('Historical samples from {{group}}', {
+              group: row.history.source_group,
+            })}
+          </p>
+          <p>
+            {t('Last Tested')} ·{' '}
+            <time dateTime={new Date(row.history.started_at).toISOString()}>
+              {new Date(row.history.started_at).toLocaleString(locale)}
+            </time>
+          </p>
+        </div>
+      )}
       {row.error && (
         <p role='alert' className='text-destructive text-sm'>
           {errors[row.error] ?? t('Upstream request failed')}
@@ -253,25 +302,6 @@ export function PelicanResultCard(props: { result: PelicanResult }) {
       )}
       {row.status === 'failed' && (row.http_status ?? 0) > 0 && (
         <p className='text-muted-foreground text-xs'>HTTP {row.http_status}</p>
-      )}
-      {documentHtml && (
-        <iframe
-          title={t('Pelican bicycle HTML animation')}
-          sandbox=''
-          referrerPolicy='no-referrer'
-          loading='lazy'
-          srcDoc={documentHtml}
-          className={drawingPreviewClass}
-        />
-      )}
-      {!documentHtml && row.svg && (
-        <img
-          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(row.svg)}`}
-          alt={t('Pelican bicycle SVG drawing')}
-          loading='lazy'
-          decoding='async'
-          className={drawingPreviewClass}
-        />
       )}
     </DrawingCard>
   )

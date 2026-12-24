@@ -32,12 +32,20 @@ export type PelicanResult = {
   http_status?: number
   html?: string
   svg?: string
+  history?: {
+    source_target_id: string
+    source_group: string
+    started_at: number
+    finished_at: number
+  }
 }
 export type PelicanPage = {
   items: PelicanResult[]
   has_more: boolean
+  next_before?: number
   enabled: boolean
   interval_minutes: number
+  historical_items?: Record<string, PelicanResult[]>
 }
 export async function getPelicanResults(
   before: number,
@@ -126,6 +134,14 @@ export type GroupSummary = {
   finished_at: number
   cache_source: 'local' | 'probe' | 'unavailable'
   truncated: boolean
+  presentation?: {
+    simulated: boolean
+    cache_hit_rate: number | null
+    error_rate: number | null
+    drawing_mode: 'live' | 'history'
+    source_group?: string
+    updated_at: number
+  }
 }
 export async function getPelicanGroups(signal?: AbortSignal): Promise<{
   groups: GroupSummary[]

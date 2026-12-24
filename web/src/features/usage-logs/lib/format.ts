@@ -322,6 +322,22 @@ export interface TieredBillingSummary {
   }>
 }
 
+/** The upstream write count, including free writes. Older logs only carry creation counters. */
+export function getReportedCacheWriteTokens(
+  other: LogOtherData | null
+): number {
+  if (other?.cache_write_tokens != null) return other.cache_write_tokens
+  const split =
+    (other?.cache_creation_tokens_5m || 0) +
+    (other?.cache_creation_tokens_1h || 0)
+  return split || other?.cache_creation_tokens || 0
+}
+
+export function hasFreeCacheWritePricing(other: LogOtherData): boolean {
+  if (other.cache_write_billing) return other.cache_write_billing === 'free'
+  return (other.free_cache_write_tokens ?? 0) > 0
+}
+
 /**
  * Whether the request payload reports any cache-related token usage. Used to
  * suppress cache pricing rows from the tiered breakdown when the request did
@@ -334,9 +350,12 @@ export function hasAnyCacheTokens(
   return (
     (other.cache_tokens || 0) > 0 ||
     (other.image_cache_tokens || 0) > 0 ||
+    (other.cache_write_billing === 'model' &&
+      (other.cache_write_tokens ?? 0) > 0) ||
     (other.cache_creation_tokens || 0) > 0 ||
     (other.cache_creation_tokens_5m || 0) > 0 ||
-    (other.cache_creation_tokens_1h || 0) > 0
+    (other.cache_creation_tokens_1h || 0) > 0 ||
+    (other.billing_tokens?.cc12h ?? 0) > 0
   )
 }
 
@@ -400,11 +419,15 @@ export function getTieredBillingSummary(
   }
 
   const cacheTokensPresent = hasAnyCacheTokens(other)
+  const freeCacheWritePricing = hasFreeCacheWritePricing(other)
 
   const priceEntries: TieredBillingSummary['priceEntries'] = []
   for (const v of BILLING_PRICING_VARS) {
     if (!v.field) continue
     if (v.group === 'cache' && !cacheTokensPresent) continue
+    if (freeCacheWritePricing && v.cacheWrite) {
+      continue
+    }
     const raw = tier[v.field as keyof ParsedTier]
     const price = Number(raw)
     if (Number.isFinite(price) && price >= 0) {

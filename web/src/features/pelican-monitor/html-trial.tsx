@@ -38,15 +38,16 @@ export function HtmlTrial(props: { group: TrialGroup }) {
           {title}
         </StatusBadge>
       }
-    >
-      <iframe
-        title={title}
-        className={drawingPreviewClass}
-        sandbox='allow-scripts'
-        referrerPolicy='no-referrer'
-        loading='lazy'
-        srcDoc={data.documentHtml}
-      />
-    </DrawingCard>
+      preview={
+        <iframe
+          title={title}
+          className={drawingPreviewClass}
+          sandbox='allow-scripts'
+          referrerPolicy='no-referrer'
+          loading='lazy'
+          srcDoc={data.documentHtml}
+        />
+      }
+    />
   )
 }

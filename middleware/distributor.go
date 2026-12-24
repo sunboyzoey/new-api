@@ -109,6 +109,20 @@ func Distribute() func(c *gin.Context) {
 					common.SetContextKey(c, constant.ContextKeyResponsesOwnerChannel, owner)
 				}
 			}
+			if modelRequest.PreviousResponseID == "" {
+				owner, err := service.ReferencedToolOwner(c)
+				if errors.Is(err, model.ErrAmbiguousToolOwner) {
+					abortWithOpenAiMessage(c, http.StatusBadRequest, model.ErrAmbiguousToolOwner.Error())
+					return
+				}
+				if err != nil {
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "tool call ownership lookup unavailable")
+					return
+				}
+				if owner > 0 {
+					common.SetContextKey(c, constant.ContextKeyResponsesOwnerChannel, owner)
+				}
+			}
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
 			channel, _, selectErr = service.SelectChannelForRequest(c, modelRequest.Model, &service.RetryParam{
@@ -276,6 +290,9 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if !gjson.ValidBytes(requestBody) {
 		return nil, errors.New("invalid JSON request body")
 	}
+	if c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/responses" && gjson.GetBytes(requestBody, "stream").Type == gjson.True {
+		BeginResponsesDownstreamStream(c)
+	}
 	if countTopLevelJSONKey(requestBody, "model") > 1 {
 		return nil, errors.New("model must be provided once")
 	}
@@ -294,6 +311,7 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	}
 	var previousID string
 	if c.Request.URL.Path == "/v1/responses" {
+		service.PrepareResponsesToolOwnership(c, requestBody)
 		previous := gjson.GetBytes(requestBody, "previous_response_id")
 		previousID, err = getJSONStringValue(previous, "previous_response_id")
 		if err != nil {

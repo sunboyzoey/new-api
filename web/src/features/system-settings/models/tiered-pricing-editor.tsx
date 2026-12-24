@@ -316,8 +316,8 @@ function RawExprEditor({ exprString, onChange }: RawExprEditorProps) {
           <div>
             {t('Variables')}: <code>len</code>, <code>p</code>, <code>c</code>,{' '}
             <code>cr</code>, <code>cc</code>, <code>cc1h</code>,{' '}
-            <code>img</code>, <code>img_cr</code>, <code>img_o</code>,{' '}
-            <code>ai</code>, <code>ao</code>
+            <code>cc12h</code>, <code>img</code>, <code>img_cr</code>,{' '}
+            <code>img_o</code>, <code>ai</code>, <code>ao</code>
           </div>
           <div>
             {t('Functions')}: <code>tier(name, value)</code>,{' '}
@@ -733,6 +733,7 @@ function CostEstimator({ effectiveExpr, fullExpr, currency }: EstimatorProps) {
     cacheReadTokens: 0,
     cacheCreateTokens: 0,
     cacheCreate1hTokens: 0,
+    cacheCreate12hTokens: 0,
     imageTokens: 0,
     imageCacheTokens: 0,
     imageOutputTokens: 0,
@@ -830,10 +831,14 @@ function CostEstimator({ effectiveExpr, fullExpr, currency }: EstimatorProps) {
               'Price',
               'Tokens'
             ) as keyof ExtraTokenValues
+            const tokenInputId = `${inputId}-${variable.key}`
             return (
               <div key={variable.key} className='space-y-1'>
-                <Label className='text-xs'>{t(variable.shortLabel)}</Label>
+                <Label htmlFor={tokenInputId} className='text-xs'>
+                  {t(variable.shortLabel)}
+                </Label>
                 <DraftNumberInput
+                  id={tokenInputId}
                   min={0}
                   value={extras[stateKey]}
                   onValueChange={(value) =>
@@ -901,8 +906,9 @@ Input side:
 - p — input token count (for pricing). Automatically excludes sub-categories priced separately (e.g., if cr is used, cache tokens are deducted from p)
 - len — total input context length (for condition checks). Not affected by auto-exclusion; always reflects the full input length. Use in tier conditions
 - cr — cache-hit (read) token count
-- cc — cache-create token count (5-min TTL)
+- cc — generic cache-write token count; excludes writes assigned a separate retention price
 - cc1h — cache-create token count (1-hour TTL, Claude-specific)
+- cc12h — cache-write token count reported with 12-hour retention by OpenAI-compatible providers
 - img — image input token count
 - ai — audio input token count
 

@@ -1611,6 +1611,59 @@ test('an Ollama channel marks a saved OpenAI-compatible chat setting in Request 
   })
 })
 
+test.each([
+  { initial: undefined, saved: [] },
+  { initial: [], saved: ['premium'] },
+  { initial: ['premium'], saved: undefined },
+])(
+  'changes cache write billing groups from $initial to $saved',
+  async ({ initial, saved }) => {
+    editingChannel = {
+      ...editingChannel,
+      setting: JSON.stringify({
+        cache_write_billing_groups: initial,
+        force_format: true,
+      }),
+    }
+    const user = userEvent.setup()
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    const tab = screen.getByRole('tab', { name: /Other Settings/ })
+    await user.click(tab)
+    const toggle = screen.getByRole('switch', {
+      name: 'Set cache write billing by group',
+    })
+    if (initial === undefined) {
+      expect(toggle).not.toBeChecked()
+      await user.click(toggle)
+    } else {
+      expect(toggle).toBeChecked()
+      expect(tab).toHaveAccessibleName(/Configured/)
+      if (initial.length === 0) {
+        await user.click(
+          screen.getByRole('combobox', {
+            name: 'Select groups billed for cache writes',
+          })
+        )
+        await user.click(await screen.findByRole('option', { name: 'premium' }))
+        await user.keyboard('{Escape}')
+      } else {
+        expect(screen.getByText('premium')).toBeVisible()
+        await user.click(toggle)
+      }
+    }
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    const { setting } = put.mock.calls[0][1] as { setting: string }
+    const parsed = JSON.parse(setting)
+    expect(parsed.cache_write_billing_groups).toEqual(saved)
+    expect(parsed.force_format).toBe(true)
+  }
+)
+
 test('an invalid edit switches categories and replaces configured styling with the field error', async () => {
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)

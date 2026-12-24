@@ -32,6 +32,24 @@ func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPut, "/", authz.ChannelWrite, controller.UpdateChannel)
 }
 
+func TestChannelIntelligenceRoutesRequireOperatePermission(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	registerChannelRoutes(engine.Group("/api"))
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/channel/42/intelligence-tests"},
+		{http.MethodGet, "/api/channel/42/intelligence-tests/record"},
+		{http.MethodPost, "/api/channel/42/intelligence-tests"},
+		{http.MethodGet, "/api/channel/42/intelligence-schedules"},
+		{http.MethodPut, "/api/channel/42/intelligence-schedules"},
+		{http.MethodDelete, "/api/channel/42/intelligence-schedules/rule"},
+	} {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))
+		assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+	}
+}
+
 func TestChannelDeleteRoutesUseSensitiveWritePermission(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodDelete, "/:id", authz.ChannelSensitiveWrite, controller.DeleteChannel)
 	assertChannelRoutePermission(t, http.MethodPost, "/batch", authz.ChannelSensitiveWrite, controller.DeleteChannelBatch)

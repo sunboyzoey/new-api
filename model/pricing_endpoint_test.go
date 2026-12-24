@@ -292,3 +292,30 @@ func TestCacheUpdateChannelSyncsAdvancedCustomConfig(t *testing.T) {
 
 	assert.Nil(t, channel2advancedCustomConfig[401])
 }
+
+func TestPricingReportsFreeCacheWritesOnlyForFullyWaivedRoutes(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	models := []string{"gpt-test"}
+	groups := []string{"refund"}
+	for id := 1; id <= 2; id++ {
+		channel := Channel{Id: id, Type: constant.ChannelTypeOpenAI, Name: "test", Status: common.ChannelStatusEnabled}
+		if id == 1 {
+			channel.SetSetting(dto.ChannelSettings{CacheWriteBillingModels: &models, CacheWriteBillingGroups: &groups})
+		}
+		require.NoError(t, DB.Create(&channel).Error)
+	}
+	for _, ability := range []Ability{
+		{Model: "gpt-test", Group: "free", ChannelId: 1, Enabled: true},
+		{Model: "gpt-test", Group: "refund", ChannelId: 1, Enabled: true},
+		{Model: "gpt-test", Group: "mixed", ChannelId: 1, Enabled: true},
+		{Model: "gpt-test", Group: "mixed", ChannelId: 2, Enabled: true},
+		{Model: "different-model", Group: "free", ChannelId: 1, Enabled: true},
+	} {
+		require.NoError(t, DB.Create(&ability).Error)
+	}
+	prices := pricingByModel(GetPricing())
+	require.Contains(t, prices, "gpt-test")
+	assert.Equal(t, []string{"free"}, prices["gpt-test"].CacheWriteFreeGroups)
+	require.Contains(t, prices, "different-model")
+	assert.Empty(t, prices["different-model"].CacheWriteFreeGroups)
+}

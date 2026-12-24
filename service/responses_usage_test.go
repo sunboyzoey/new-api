@@ -10,7 +10,64 @@ import (
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func TestResponsesWireUsageCacheWrites(t *testing.T) {
+	groups := []string{"Example"}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: dto.ChannelSettings{CacheWriteBillingGroups: &groups}}}
+	for _, tc := range []struct {
+		name    string
+		usage   string
+		writes  int
+		present bool
+	}{
+		{"canonical", `{"input_tokens_details":{"cache_write_tokens":8}}`, 8, true},
+		{"reported aliases", `{"cache_creation_input_tokens":8,"input_tokens_details":{"cache_creation_tokens":8},"prompt_tokens_details":{"cacheWriteTokens":8}}`, 8, true},
+		{"explicit zero", `{"cache_creation_input_tokens":0}`, 0, true},
+		{"missing", `{"input_tokens":32}`, 0, false},
+		{"no inferred count", `{"cache_creation_input_tokens":"8","cache_creation":{"ephemeral_5m_input_tokens":8},"input_tokens_details":{"cache_creation_tokens":2.5}}`, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var source dto.Usage
+			require.NoError(t, common.UnmarshalJsonStr(tc.usage, &source))
+			var result dto.Usage
+			ApplyResponsesWireUsage(info, &result, &source, gjson.Parse(tc.usage))
+			assert.Equal(t, tc.writes, result.PromptTokensDetails.CacheCreationTokensTotal())
+			assert.Equal(t, tc.present, result.InputTokensDetails != nil)
+		})
+	}
+
+	// Both locations represent the same snapshot. A later event without a
+	// native snapshot must not overwrite the authoritative native count.
+	wire := []byte(`{"type":"response.in_progress","usage":{"input_tokens":32,"cache_creation_input_tokens":8},"response":{"usage":{"input_tokens":32,"input_tokens_details":{"cache_creation_tokens":8},"billing_usage":{"source":"openai_responses","semantic":"openai","openai_usage":{"input_tokens":32,"cache_creation_input_tokens":6}}}}}`)
+	var event dto.ResponsesStreamResponse
+	require.NoError(t, common.Unmarshal(wire, &event))
+	for _, configured := range []bool{true, false} {
+		meta := &relaycommon.ChannelMeta{}
+		if configured {
+			meta.ChannelSetting.CacheWriteBillingGroups = &groups
+		}
+		acc := NewResponsesUsageAccumulator(&relaycommon.RelayInfo{ChannelMeta: meta, StreamStatus: relaycommon.NewStreamStatus()})
+		acc.Observe(&event, wire)
+		acc.Observe(&event, wire)
+		acc.Observe(&dto.ResponsesStreamResponse{Type: "response.done"}, []byte(`{"type":"response.done","usage":{"cache_creation_input_tokens":8}}`))
+		usage := acc.Finish()
+		want := 0
+		if configured {
+			want = 8
+		}
+		assert.Equal(t, 32, usage.PromptTokens)
+		assert.Equal(t, want, usage.PromptTokensDetails.CacheCreationTokensTotal())
+		native, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		wantNative := 0
+		if configured {
+			wantNative = 6
+		}
+		assert.Equal(t, wantNative, native.PromptTokensDetails.CacheCreationTokensTotal())
+	}
+}
 
 func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 	operation_setting.SetToolPriceForTest("responses_priced_fn", 5)

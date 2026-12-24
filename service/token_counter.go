@@ -50,6 +50,40 @@ func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *rela
 	if !constant.CountToken {
 		return 0, nil
 	}
+	if _, responses := info.Request.(*dto.OpenAIResponsesRequest); responses && meta != nil {
+		// Responses.GetTokenCountMeta creates private FileSources. Their image
+		// payloads are needed for estimation only, not for forwarding the DTO.
+		// Preserve URL caches: a later converter must not re-fetch a URL whose
+		// content could change after it was counted. Inline data is immutable.
+		privateInlineMedia := true
+		for _, file := range meta.Files {
+			if file == nil || file.Source == nil {
+				continue
+			}
+			if _, inline := file.Source.(*types.Base64Source); !inline || file.Source.HasCache() || file.Source.IsRegistered() {
+				privateInlineMedia = false
+				break
+			}
+		}
+		// Keep the normal shared-cache path if an earlier stage loaded media.
+		if _, shared := c.Get(string(constant.ContextKeyFileSourcesToCleanup)); !shared && privateInlineMedia {
+			estimation := &gin.Context{Request: c.Request}
+			estimation.Set(common.RequestIdKey, c.GetString(common.RequestIdKey))
+			common.SetContextKey(estimation, constant.ContextKeyOriginalModel, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+			defer func() {
+				CleanupFileSources(estimation)
+				// The pricing stage uses scalar metadata, never the prompt text
+				// or media sources. Do not retain these while waiting upstream.
+				meta.Files = nil
+				meta.CombineText = ""
+			}()
+			tokens, err := CountRequestToken(estimation, meta, info)
+			if err == nil {
+				common.SetContextKey(c, constant.ContextKeyPromptTokens, tokens)
+			}
+			return tokens, err
+		}
+	}
 	return CountRequestToken(c, meta, info)
 }
 

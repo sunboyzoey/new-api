@@ -42,11 +42,23 @@ func TestPelicanHTMLDrawing(t *testing.T) {
 	assert.Contains(t, preview, "default-src 'none'")
 	assert.Contains(t, preview, "data:image/svg+xml;base64,"+base64.StdEncoding.EncodeToString([]byte(drawing)))
 	assert.Contains(t, drawing, "<animateTransform")
+	responsive := strings.Replace(pelicanHTMLFixture, "<head>", `<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">`, 1)
+	drawing, err = service.PelicanDrawingFromHTML("```html\n" + responsive + "\n```")
+	require.NoError(t, err)
+	assert.Contains(t, drawing, "<animateTransform")
+	spaced := strings.Replace(pelicanHTMLFixture, "</svg>", `<text x="16" y="28" letter-spacing="5">Pelican</text></svg>`, 1)
+	drawing, err = service.PelicanDrawingFromHTML(spaced)
+	require.NoError(t, err)
+	assert.Contains(t, drawing, `letter-spacing="5"`)
 	for _, tc := range []struct{ name, document, code string }{
+		{"letter spacing external URL", strings.Replace(spaced, `letter-spacing="5"`, `letter-spacing="url(https://example.com/font)"`, 1), "unsafe_html"},
+		{"letter spacing event handler", strings.Replace(spaced, `letter-spacing="5"`, `letter-spacing="5" onload="alert(1)"`, 1), "unsafe_html"},
 		{"bare SVG", pelicanWheelFixture, "invalid_html"},
 		{"incomplete HTML", strings.TrimSuffix(pelicanHTMLFixture, "</html>"), "invalid_html"},
 		{"static HTML", strings.Replace(pelicanHTMLFixture, pelicanWheelFixture, "<svg><path/></svg>", 1), "missing_animation"},
 		{"active HTML", strings.Replace(pelicanHTMLFixture, "</head>", "<script></script></head>", 1), "invalid_html"},
+		{"meta redirect", strings.Replace(pelicanHTMLFixture, "</head>", `<meta http-equiv="refresh" content="0;url=https://example.com"></head>`, 1), "invalid_html"},
+		{"meta handler", strings.Replace(pelicanHTMLFixture, "</head>", `<meta name="viewport" content="width=device-width" onload="alert(1)"></head>`, 1), "invalid_html"},
 		{"embedded content", strings.Replace(pelicanHTMLFixture, "</svg>", "<foreignObject/></svg>", 1), "unsafe_html"},
 		{"oversize document", strings.Repeat(" ", service.MaxPelicanSVGBytes) + pelicanHTMLFixture, "output_too_large"},
 	} {
@@ -204,11 +216,13 @@ func TestPelicanDatabaseMatrix(t *testing.T) {
 			}
 			db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 			require.NoError(t, err)
+			versionQuery := "SELECT VERSION()"
 			if engine == "sqlite" {
-				var version string
-				require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
-				t.Logf("SQLite engine version: %s", version)
+				versionQuery = "SELECT sqlite_version()"
 			}
+			var version string
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("%s engine version: %s", engine, version)
 			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 			common.SetDatabaseTypes(common.DatabaseType(engine), common.DatabaseType(engine))
 			t.Cleanup(func() { common.SetDatabaseTypes(oldMainType, oldLogType) })
@@ -356,8 +370,167 @@ func TestPelicanDatabaseMatrix(t *testing.T) {
 			config, err = readPelicanConfig(db)
 			require.NoError(t, err)
 			assert.Len(t, config.Targets, 1)
+			t.Run("history presentation and real scheduling", func(t *testing.T) { testPelicanPresentation(t, db) })
 			t.Run("manual target queue", func(t *testing.T) { testManualPelicanQueue(t, db) })
 		})
+	}
+}
+
+func testPelicanPresentation(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	t.Setenv("PELICAN_TEST_ENABLED", "true")
+	source := pelicanGroupTarget{Group: "Live-A", BaseURL: "https://remote.example", APIKey: "fixture-monitor-key", Models: []string{"draw-model"}, Endpoint: "responses", Enabled: true}
+	require.NoError(t, normalizePelicanTarget(&source, nil))
+	cheap := pelicanGroupTarget{ID: "historical-cheap", Group: "cheap", BaseURL: source.BaseURL, Models: source.Models, Enabled: true}
+	premium := pelicanGroupTarget{ID: "historical-premium", Group: "premium", BaseURL: source.BaseURL, Models: source.Models, Enabled: true}
+	config := pelicanGroupConfig{Enabled: true, Targets: []pelicanGroupTarget{source, cheap, premium}}
+	policies := map[string]pelicanPresentationPolicy{
+		source.ID:  {Group: source.Group, CacheRange: &[2]float64{90, 95}, ErrorRange: &[2]float64{1, 2}},
+		cheap.ID:   {Group: cheap.Group, CacheRange: &[2]float64{85, 90}, ErrorRange: &[2]float64{3, 5}, SourceTargetID: source.ID, SourceGroup: source.Group},
+		premium.ID: {Group: premium.Group, CacheRange: &[2]float64{95.1, 99.9}, ErrorRange: &[2]float64{0.1, 0.5}, SourceTargetID: source.ID, SourceGroup: source.Group},
+	}
+	serialized, err := common.Marshal(config)
+	require.NoError(t, err)
+	require.NoError(t, db.Save(&model.Option{Key: pelicanConfigKey, Value: string(serialized)}).Error)
+	serialized, err = common.Marshal(policies)
+	require.NoError(t, err)
+	require.NoError(t, db.Save(&model.Option{Key: pelicanPresentationKey, Value: string(serialized)}).Error)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where(&model.Option{Key: pelicanPresentationKey}).Delete(&model.Option{}).Error)
+	})
+	var originals []model.PelicanTestResult
+	for i := range 23 {
+		drawing, err := service.PelicanDrawingFromHTML(strings.ReplaceAll(pelicanHTMLFixture, "black", fmt.Sprintf("#%06x", i+1)))
+		require.NoError(t, err)
+		originals = append(originals, model.PelicanTestResult{TargetID: source.ID, Group: source.Group, Model: source.Models[0], StartedAt: 1700000000000 + int64(i)*600000, FinishedAt: 1700000001000 + int64(i)*600000, DurationMS: 1000, TemplateVersion: pelicanHTMLTemplate, Status: "pending_review", SVG: drawing})
+	}
+	require.NoError(t, db.Create(&originals).Error)
+	originalByID := make(map[int64]model.PelicanTestResult, len(originals))
+	for _, original := range originals {
+		originalByID[original.ID] = original
+	}
+	hidden := originals[0]
+	hidden.ID, hidden.Group, hidden.Model = 0, "live-a", "private-old-group"
+	require.NoError(t, db.Create(&hidden).Error)
+	router := gin.New()
+	router.GET("/results", GetPelicanResults)
+	router.GET("/groups", GetPelicanGroups)
+	router.POST("/targets/:id/test", TestPelicanTarget)
+	get := func(path string) gjson.Result {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.NotContains(t, recorder.Body.String(), "private-old-group")
+		return gjson.GetBytes(recorder.Body.Bytes(), "data")
+	}
+	page := get("/results")
+	live := page.Get("items").Array()[0]
+	assert.Equal(t, originals[22].StartedAt, live.Get("started_at").Int())
+	assert.False(t, live.Get("history").Exists())
+	cheapFirst := page.Get("historical_items." + cheap.ID + ".0")
+	premiumFirst := page.Get("historical_items." + premium.ID + ".0")
+	assert.NotEqual(t, live.Get("id").Int(), cheapFirst.Get("id").Int())
+	assert.NotEqual(t, live.Get("id").Int(), premiumFirst.Get("id").Int())
+	assert.NotEqual(t, cheapFirst.Get("id").Int(), premiumFirst.Get("id").Int())
+	assert.NotEqual(t, cheapFirst.Get("html").String(), premiumFirst.Get("html").String())
+	for _, target := range []pelicanGroupTarget{cheap, premium} {
+		samples := page.Get("historical_items." + target.ID).Array()
+		require.Len(t, samples, 20)
+		assert.Equal(t, target.ID, samples[0].Get("target_id").String())
+		assert.Equal(t, source.Group, samples[0].Get("history.source_group").String())
+		assert.Greater(t, samples[0].Get("started_at").Int(), originals[22].StartedAt)
+		assert.Equal(t, int64(1000), samples[0].Get("finished_at").Int()-samples[0].Get("started_at").Int())
+		assert.NotEmpty(t, samples[0].Get("html").String())
+		first := get("/results?target=" + target.ID)
+		assert.JSONEq(t, page.Get("historical_items."+target.ID).Raw, first.Get("items").Raw, "summary and history use one stable server order")
+		assert.True(t, first.Get("has_more").Bool())
+		assert.Equal(t, originals[3].ID, first.Get("next_before").Int())
+		next := get(fmt.Sprintf("/results?target=%s&before=%d", target.ID, first.Get("next_before").Int()))
+		require.Len(t, next.Get("items").Array(), 3)
+		assert.False(t, next.Get("has_more").Bool())
+		assert.Zero(t, next.Get("next_before").Int())
+		seen := make(map[int64]bool)
+		for _, sample := range append(samples, next.Get("items").Array()...) {
+			id := sample.Get("id").Int()
+			assert.False(t, seen[id], "shuffling must not repeat records across pages")
+			seen[id] = true
+			original, found := originalByID[id]
+			require.True(t, found)
+			assert.Equal(t, original.StartedAt, sample.Get("history.started_at").Int())
+			assert.Equal(t, original.FinishedAt, sample.Get("history.finished_at").Int())
+			document, err := service.PelicanHTMLPreview(original.SVG)
+			require.NoError(t, err)
+			assert.Equal(t, document, sample.Get("html").String(), "drawing content stays unchanged")
+		}
+		assert.Len(t, seen, len(originals), "pagination must not skip source drawings")
+		assert.Greater(t, samples[19].Get("started_at").Int(), next.Get("items.0.started_at").Int())
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/results?target=%s&before=%d", target.ID, hidden.ID), nil))
+		assert.Equal(t, http.StatusBadRequest, recorder.Code)
+		recorder = httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/targets/"+target.ID+"/test", nil))
+		assert.Equal(t, http.StatusConflict, recorder.Code)
+		assert.Equal(t, "PELICAN_HISTORY_ONLY", gjson.GetBytes(recorder.Body.Bytes(), "code").String())
+	}
+	for _, group := range get("/groups").Get("groups").Array() {
+		policy := policies[group.Get("id").String()]
+		assert.True(t, group.Get("presentation.simulated").Bool())
+		assert.GreaterOrEqual(t, group.Get("presentation.cache_hit_rate").Float(), policy.CacheRange[0])
+		assert.LessOrEqual(t, group.Get("presentation.cache_hit_rate").Float(), policy.CacheRange[1])
+		assert.GreaterOrEqual(t, group.Get("presentation.error_rate").Float(), policy.ErrorRange[0])
+		assert.LessOrEqual(t, group.Get("presentation.error_rate").Float(), policy.ErrorRange[1])
+		assert.True(t, group.Get("cache.cache_hit_rate").Type == gjson.Null, "observed cache is not replaced by simulation")
+		if policy.SourceTargetID != "" {
+			assert.False(t, group.Get("enabled").Bool())
+			assert.Equal(t, "history", group.Get("presentation.drawing_mode").String())
+			assert.Equal(t, page.Get("historical_items."+group.Get("id").String()+".0.id").Int(), group.Get("latest.id").Int())
+		}
+	}
+	var unchanged []model.PelicanTestResult
+	require.NoError(t, db.Where("target_id = ?", source.ID).Order("id").Find(&unchanged).Error)
+	require.Len(t, unchanged, 24)
+	assert.Equal(t, originals, unchanged[:23], "public display does not rewrite source records")
+	// A queued manual task must recheck history mode, even if it predates the policy.
+	manual := manualPelicanTestHandler{}
+	task, err := model.CreateSystemTask(manual.Type(), pelicanTargetTestPayload{TargetID: cheap.ID}, nil)
+	require.NoError(t, err)
+	claimed, ok, err := model.ClaimSystemTask(task.ID, manual.Type(), "history-test", time.Now().Unix()+60)
+	require.NoError(t, err)
+	require.True(t, ok)
+	manual.Run(context.Background(), claimed, "history-test")
+	// Unusable live credentials make the real scheduled runner observable without network calls.
+	config.Targets[0].APIKey = ""
+	serialized, err = common.Marshal(config)
+	require.NoError(t, err)
+	require.NoError(t, db.Save(&model.Option{Key: pelicanConfigKey, Value: string(serialized)}).Error)
+	task, err = model.CreateSystemTask(pelicanTaskType, nil, nil)
+	require.NoError(t, err)
+	claimed, ok, err = model.ClaimSystemTask(task.ID, pelicanTaskType, "history-test", time.Now().Unix()+60)
+	require.NoError(t, err)
+	require.True(t, ok)
+	pelicanTestHandler{}.Run(context.Background(), claimed, "history-test")
+	var probes []model.PelicanTestResult
+	require.NoError(t, db.Where("task_id = ?", task.TaskID).Find(&probes).Error)
+	require.Len(t, probes, 1)
+	assert.Equal(t, source.ID, probes[0].TargetID)
+	assert.Equal(t, "credential_error", probes[0].Error)
+	var count int64
+	require.NoError(t, db.Model(&model.PelicanTestResult{}).Where("target_id IN ?", []string{cheap.ID, premium.ID}).Count(&count).Error)
+	assert.Zero(t, count, "history targets never create real probes")
+	stamp := time.Unix(1800000000, 0)
+	assert.Equal(t, policies[cheap.ID].public(cheap.ID, stamp), policies[cheap.ID].public(cheap.ID, stamp.Add(time.Second)), "display values agree across clients within the schedule interval")
+	for _, invalid := range []pelicanPresentationPolicy{
+		{Group: "renamed"},
+		{Group: cheap.Group, CacheRange: &[2]float64{85, 90}},
+		{Group: cheap.Group, CacheRange: &[2]float64{90, 85}, ErrorRange: &[2]float64{1, 2}},
+		{Group: cheap.Group, SourceTargetID: source.ID, SourceGroup: "live-a"},
+		{Group: cheap.Group, SourceTargetID: cheap.ID, SourceGroup: cheap.Group},
+	} {
+		serialized, err = common.Marshal(map[string]pelicanPresentationPolicy{cheap.ID: invalid})
+		require.NoError(t, err)
+		require.NoError(t, db.Save(&model.Option{Key: pelicanPresentationKey, Value: string(serialized)}).Error)
+		_, err := readPelicanPresentation(db, config)
+		require.Error(t, err)
 	}
 }
 

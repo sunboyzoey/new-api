@@ -1,7 +1,8 @@
 import { createHash, webcrypto } from 'node:crypto'
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { PelicanResultCard, PelicanResultGrid } from '../group-history'
@@ -39,6 +40,19 @@ const group = {
   group: review.group,
   models: [review.model],
 }
+const svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>'
+const result = {
+  id: 2,
+  target_id: group.id,
+  group: group.group,
+  model: 'scheduled-model',
+  started_at: record.finished_at,
+  finished_at: record.finished_at,
+  duration_ms: 100,
+  status: 'pending_review' as const,
+  error: '',
+}
+const scheduledHtml = `<!DOCTYPE html><html><head></head><body><img src="data:image/svg+xml;base64,${btoa(svg)}"></body></html>`
 const fetchManifest = vi.fn<typeof fetch>()
 
 beforeEach(() => {
@@ -146,24 +160,11 @@ it.each([
   expect(await getHtmlTrial(review, new AbortController().signal)).toBeNull()
 })
 
-it('gives the one-time trial and scheduled drawings the same compact preview in the results grid', async () => {
+it('covers each compact HTML and SVG preview with its own enlarge target', async () => {
   fetchManifest.mockResolvedValueOnce(Response.json(record))
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   })
-  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>'
-  const result = {
-    id: 2,
-    target_id: group.id,
-    group: group.group,
-    model: 'scheduled-model',
-    started_at: record.finished_at,
-    finished_at: record.finished_at,
-    duration_ms: 100,
-    status: 'pending_review' as const,
-    error: '',
-  }
-  const scheduledHtml = `<!DOCTYPE html><html><head></head><body><img src="data:image/svg+xml;base64,${btoa(svg)}"></body></html>`
 
   render(
     <QueryClientProvider client={client}>
@@ -182,10 +183,14 @@ it('gives the one-time trial and scheduled drawings the same compact preview in 
   })
   for (const preview of [trial, scheduled, historical]) {
     expect(preview).toHaveClass('aspect-4/3', 'w-full')
-    expect(preview.closest('[data-slot="card"]')).toHaveAttribute(
-      'data-size',
-      'sm'
-    )
+    const card = preview.closest<HTMLElement>('[data-slot="card"]')
+    expect.assert(card)
+    const trigger = within(card).getByRole('button', {
+      name: 'Enlarge preview',
+    })
+    expect(trigger).toHaveClass('absolute', 'inset-0', 'size-full')
+    expect(trigger.closest('.relative')).toContainElement(preview)
+    expect(card).toHaveAttribute('data-size', 'sm')
   }
   expect(scheduled).toHaveAttribute('sandbox', '')
   expect(scheduled).toHaveAttribute('referrerpolicy', 'no-referrer')
@@ -204,6 +209,53 @@ it('gives the one-time trial and scheduled drawings the same compact preview in 
     'src',
     `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
   )
+})
+
+it('opens the scheduled animation with its original sandbox and returns focus on Escape', async () => {
+  const user = userEvent.setup()
+  render(<PelicanResultCard result={{ ...result, html: scheduledHtml }} />)
+  const preview = screen.getByTitle('Pelican bicycle HTML animation')
+  const trigger = screen.getByRole('button', { name: 'Enlarge preview' })
+  trigger.focus()
+  await user.keyboard('{Enter}')
+  const dialog = await screen.findByRole('dialog')
+  const frame = within(dialog).getByTitle('Pelican bicycle HTML animation')
+  expect(frame).toHaveAttribute('sandbox', '')
+  expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer')
+  expect(frame).toHaveAttribute('srcdoc', preview.getAttribute('srcdoc'))
+
+  await user.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  await waitFor(() => expect(trigger).toHaveFocus())
+})
+
+it('opens the selected SVG image and closes it with the dialog button', async () => {
+  const user = userEvent.setup()
+  render(<PelicanResultCard result={{ ...result, svg }} />)
+  await user.click(screen.getByRole('button', { name: 'Enlarge preview' }))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).getByRole('img')).toHaveAttribute(
+    'src',
+    `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+  )
+  await user.click(within(dialog).getByRole('button', { name: 'Close' }))
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+})
+
+it('omits the enlarge action when a failed test has no drawing', () => {
+  render(
+    <PelicanResultCard
+      result={{ ...result, status: 'failed', error: 'timeout' }}
+    />
+  )
+  expect(screen.getByRole('alert')).toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Enlarge preview' })
+  ).not.toBeInTheDocument()
 })
 
 it.each([

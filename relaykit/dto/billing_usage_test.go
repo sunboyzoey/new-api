@@ -90,6 +90,35 @@ func TestNewEstimatedGeminiChatBillingUsage(t *testing.T) {
 	assert.Equal(t, 18, billingUsage.GeminiUsageMetadata.TotalTokenCount)
 }
 
+func TestOpenAICacheWriteRetentionSnapshots(t *testing.T) {
+	var original Usage
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":30,"cache_write_tokens_details":{"ttl_30m_tokens":20,"ttl_12h_tokens":10}}}`), &original))
+	billing := NewOpenAIResponsesBillingUsage(&original)
+	require.NotNil(t, billing)
+	original.InputTokensDetails.CacheWriteTokensDetails.TTL12hTokens = 99
+	canonical, ok := billing.CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 10, canonical.PromptTokensDetails.CacheWrite12hTokens())
+	assert.Equal(t, 30, canonical.PromptTokensDetails.CacheCreationTokensTotal())
+
+	var correction Usage
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"input_tokens_details":{"cache_write_tokens_details":{"ttl_30m_tokens":30,"ttl_12h_tokens":0}}}`), &correction))
+	merged := MergeUsageNonZero(canonical, &correction)
+	correction.InputTokensDetails.CacheWriteTokensDetails.TTL12hTokens = 9
+	assert.Equal(t, 0, merged.InputTokensDetails.CacheWrite12hTokens())
+	assert.Equal(t, 10, billing.OpenAIUsage.InputTokensDetails.CacheWrite12hTokens())
+	encoded, err := kitutil.Marshal(merged.InputTokensDetails)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"cache_write_tokens_details":{"ttl_30m_tokens":30,"ttl_12h_tokens":0}`)
+
+	details := original.InputTokensDetails
+	assert.Equal(t, 30, details.CacheWrite12hTokens(), "the 12h subset cannot exceed the total")
+	details.CacheWriteTokensDetails.TTL12hTokens = -3
+	assert.Zero(t, details.CacheWrite12hTokens())
+	details.CacheWriteTokensDetails = nil
+	assert.Zero(t, details.CacheWrite12hTokens(), "aggregate-only usage does not imply a retention tier")
+}
+
 func TestCanonicalGeminiUsageClampsNegativeCompletionFromTotalMinusPrompt(t *testing.T) {
 	usage, ok := NewGeminiChatBillingUsage(&GeminiUsageMetadata{
 		PromptTokenCount: 50,

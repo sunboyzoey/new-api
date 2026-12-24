@@ -484,7 +484,20 @@ func testChannelWithProbe(ctx context.Context, channel *model.Channel, testUserI
 	if probe != nil && httpResp != nil && httpResp.Body != nil {
 		body := httpResp.Body
 		defer body.Close()
-		httpResp.Body = io.NopCloser(io.LimitReader(body, 1024*1024))
+		probeBody, readErr := io.ReadAll(io.LimitReader(body, maxIntelligenceResponseBytes+1))
+		var probeErr error
+		if len(probeBody) > maxIntelligenceResponseBytes {
+			probeErr = errIntelligenceResponseTooLarge
+		} else if readErr != nil {
+			probeErr = errIntelligenceResponseReadFailed
+		}
+		if probeErr != nil {
+			// Do not log response bodies or provider error strings: either may
+			// contain credentials. The class and byte count identify this stage.
+			common.SysError(fmt.Sprintf("channel probe response failed: channel_id=%d model=%s endpoint_type=%s status=%d bytes=%d limit_bytes=%d elapsed_ms=%d failure=%s read_error_type=%T", channel.Id, testModel, endpointType, httpResp.StatusCode, len(probeBody), maxIntelligenceResponseBytes, time.Since(tik).Milliseconds(), probeErr.Error(), readErr))
+			return testResult{context: c, localErr: probeErr}
+		}
+		httpResp.Body = io.NopCloser(bytes.NewReader(probeBody))
 	}
 	usageA, respErr := adaptor.DoResponse(c, httpResp, info)
 	if respErr != nil {
@@ -503,7 +516,9 @@ func testChannelWithProbe(ctx context.Context, channel *model.Channel, testUserI
 		}
 	}
 	result := w.Result()
-	respBody, err := readTestResponseBody(result.Body, isStream)
+	// Intelligence probes need the complete (already bounded) drawing, while
+	// ordinary connection tests keep their short stream-log preview.
+	respBody, err := readTestResponseBody(result.Body, isStream && probe == nil)
 	if err != nil {
 		return testResult{
 			context:     c,

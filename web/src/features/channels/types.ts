@@ -80,6 +80,8 @@ export type Channel = z.infer<typeof channelSchema>
 // ============================================================================
 
 export interface ChannelSettings {
+  cache_write_billing_groups?: string[]
+  cache_write_billing_models?: string[] | null
   task_plugin_key?: string
   task_extend_plugin_keys?: string[]
   force_format?: boolean

@@ -17,14 +17,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -40,6 +43,63 @@ import (
 )
 
 var responsesWSTestUserSequence atomic.Int64
+
+func TestResponsesDownstreamFirstBusiness(t *testing.T) {
+	start := time.Unix(100, 0)
+	for _, tc := range []struct{ kind, payload string }{
+		{"response.completed", `{"response":{"status":"completed"}}`},
+		{"response.reasoning_summary_text.delta", `{"delta":"visible"}`},
+		{"response.output_item.done", `{"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"visible"}]}}`},
+		{"response.content_part.added", `{"part":{"type":"output_text","text":"answer"}}`},
+		{"response.output_item.added", `{"item":{"type":"function_call","name":"example"}}`},
+		{"response.web_search_call.in_progress", `{}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			tracker := helper.BeginResponsesDownstreamFlush(c, start)
+			tracker.ObserveEvent(start, "response.in_progress", `{}`)
+			tracker.ObserveEvent(start, "response.output_text.delta", `{"delta":""}`)
+			tracker.ObserveEvent(start, "response.output_item.added", `{"item":{"type":"reasoning","encrypted_content":"private"}}`)
+			tracker.ObserveEvent(start, "private-extension", `{"item":{"type":"function_call"}}`)
+			before, err := common.Marshal(tracker.Snapshot(start))
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"elapsed_ms":0,"last_progress_flush_ms":0}`, string(before))
+
+			tracker.ObserveEvent(start, tc.kind, tc.payload)
+			tracker.ObserveEvent(start.Add(time.Second), "response.output_text.delta", `{"delta":"later"}`)
+			got := tracker.Snapshot(start.Add(2 * time.Second))
+			require.NotNil(t, got.FirstBusinessFlushMS)
+			assert.Zero(t, *got.FirstBusinessFlushMS)
+			assert.Equal(t, tc.kind, got.FirstBusinessEventType)
+			require.NotNil(t, got.LastTextFlushMS)
+			assert.EqualValues(t, 1000, *got.LastTextFlushMS)
+		})
+	}
+}
+
+func TestResponsesDownstreamTaskFrame(t *testing.T) {
+	const kind = "response.output_text.delta"
+	for _, action := range []string{"success", "flush error"} {
+		t.Run(action, func(t *testing.T) {
+			w := &responsesFlushTestWriter{ResponseRecorder: httptest.NewRecorder(), target: kind, action: action}
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			tracker := helper.BeginResponsesDownstreamFlush(c, time.Now())
+			text := "visible"
+			require.NoError(t, writeTaskPluginProtocolEvent(c, taskdto.PluginResponsesStreamEvent{Type: kind, Delta: &text}))
+			assert.Equal(t, 1, w.writes)
+			assert.Equal(t, 1, w.flushes)
+			got := tracker.Snapshot(time.Now())
+			if action == "success" {
+				assert.Equal(t, kind, got.FirstBusinessEventType)
+				assert.NotNil(t, got.LastTextFlushMS)
+			} else {
+				assert.Equal(t, "flush_error", got.LastEventIssue)
+				assert.Nil(t, got.LastTextFlushMS)
+			}
+		})
+	}
+}
 
 func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 	t.Helper()
@@ -1676,6 +1736,357 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 			requests, successes := waitPerfCounters(t, 1)
 			assert.Equal(t, int64(1), requests)
 			assert.Zero(t, successes)
+		})
+	}
+}
+
+type responsesFlushTestWriter struct {
+	*httptest.ResponseRecorder
+	target, action, current string
+	writes, flushes         int
+	cancel                  context.CancelFunc
+	created                 chan struct{}
+	createdOnce             sync.Once
+}
+
+func (w *responsesFlushTestWriter) Write(p []byte) (int, error) {
+	line, _, _ := strings.Cut(string(p), "\n")
+	w.current = strings.TrimPrefix(line, "event: ")
+	if w.current == w.target {
+		w.writes++
+		switch w.action {
+		case "short":
+			return w.ResponseRecorder.Write(p[:len(p)-1])
+		case "write error":
+			return 0, io.ErrClosedPipe
+		}
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *responsesFlushTestWriter) Flush() {
+	if w.current == w.target {
+		w.flushes++
+	}
+	w.ResponseRecorder.Flush()
+}
+
+func (w *responsesFlushTestWriter) FlushError() error {
+	if w.current == w.target {
+		w.flushes++
+		if w.action == "flush error" {
+			return io.ErrClosedPipe
+		}
+	}
+	w.ResponseRecorder.Flush()
+	if w.created != nil && w.current == "response.created" {
+		w.createdOnce.Do(func() { close(w.created) })
+	}
+	if w.current == w.target && w.action == "cancel" {
+		w.cancel()
+	}
+	return nil
+}
+
+// This wrapper exposes the legacy void Flush method even when its transport
+// also implements FlushError.
+type responsesVoidFlushTestWriter struct {
+	http.ResponseWriter
+	http.Flusher
+}
+
+func TestResponsesDownstreamUnconfirmedFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, issue string
+		voidOnly, event     bool
+		wantFlushes         int
+	}{
+		{name: "short ping", action: "short", issue: "short_write", wantFlushes: 1},
+		{name: "ping flush fails", action: "flush error", issue: "flush_error", wantFlushes: 1},
+		{name: "ping write fails", action: "write error", issue: "write_error"},
+		{name: "void ping flush", voidOnly: true, issue: "unknown", wantFlushes: 1},
+		{name: "void event flush", voidOnly: true, event: true, issue: "unknown", wantFlushes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const eventType = "response.output_text.delta"
+				sink := &responsesFlushTestWriter{ResponseRecorder: httptest.NewRecorder(), target: ": PING", action: tc.action}
+				if tc.event {
+					sink.target = eventType
+				}
+				var w http.ResponseWriter = sink
+				if tc.voidOnly {
+					w = responsesVoidFlushTestWriter{sink, sink}
+				}
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				tracker := helper.BeginResponsesDownstreamFlush(c, time.Now())
+				var lastPing *int64
+				wantWrites, wantFlushes := 1, tc.wantFlushes
+				if tc.action == "flush error" {
+					sink.action = ""
+					require.NoError(t, helper.PingData(c))
+					lastPing = tracker.Snapshot(time.Now()).LastPingFlushMS
+					require.NotNil(t, lastPing)
+					// Advance virtual time so a failed flush cannot accidentally match
+					// the previous timestamp after millisecond rounding.
+					time.Sleep(5 * time.Millisecond)
+					sink.action = tc.action
+					wantWrites++
+					wantFlushes++
+				}
+				var err error
+				if tc.event {
+					err = helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, `{"type":"response.output_text.delta","delta":"private-test-answer"}`)
+				} else {
+					err = helper.PingData(c)
+				}
+				if tc.action == "write error" {
+					require.ErrorIs(t, err, io.ErrClosedPipe)
+				} else {
+					require.NoError(t, err)
+				}
+				snapshot := tracker.Snapshot(time.Now())
+				if tc.event {
+					assert.Equal(t, tc.issue, snapshot.LastEventIssue)
+					assert.Nil(t, snapshot.LastTextFlushMS)
+					assert.Nil(t, snapshot.FirstBusinessFlushMS)
+				} else {
+					assert.Equal(t, tc.issue, snapshot.LastPingIssue)
+					assert.Equal(t, lastPing, snapshot.LastPingFlushMS)
+				}
+				assert.NoError(t, c.Request.Context().Err())
+				assert.Equal(t, wantWrites, sink.writes)
+				assert.Equal(t, wantFlushes, sink.flushes)
+			})
+		})
+	}
+}
+
+type responsesSummaryPanicWriter struct{ io.Writer }
+
+func (w responsesSummaryPanicWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if strings.Contains(string(p), " | responses_downstream_flush_summary ") {
+		panic("test summary sink failure")
+	}
+	return n, err
+}
+
+func TestResponsesDownstreamFlushSummary(t *testing.T) {
+	const textEvent = "response.output_text.delta"
+	const completed = "response.completed"
+	for _, tc := range []struct {
+		name, target, action           string
+		progressOnly, retry, sinkPanic bool
+		wantText, wantOK               bool
+		body                           string
+		rejectedStatus                 int
+		omitSummary                    bool
+	}{
+		{name: "completed", wantText: true, wantOK: true},
+		{name: "cancel after ping and progress", target: "response.in_progress", action: "cancel", progressOnly: true},
+		{name: "cancel after text", target: textEvent, action: "cancel", wantText: true},
+		{name: "short text write", target: textEvent, action: "short"},
+		{name: "text flush fails", target: textEvent, action: "flush error"},
+		{name: "cancel after completed flush", target: completed, action: "cancel", wantText: true, wantOK: true},
+		{name: "two channels one summary", retry: true, wantText: true, wantOK: true},
+		{name: "summary sink panics", sinkPanic: true, wantText: true, wantOK: true},
+		{name: "stream fails validation", body: `{"input":"private-test-question","stream":true}`, rejectedStatus: http.StatusBadRequest},
+		{name: "stream has no eligible channel", body: `{"model":"missing-channel","stream":true}`, rejectedStatus: http.StatusServiceUnavailable},
+		{name: "nonstream fails validation", body: `{"input":"private-test-question","stream":false}`, rejectedStatus: http.StatusBadRequest, omitSummary: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runResponsesAliasFixtureInChild(t) {
+				return
+			}
+			require.NoError(t, i18n.Init())
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			writer := &responsesFlushTestWriter{ResponseRecorder: httptest.NewRecorder(), target: tc.target, action: tc.action, cancel: cancel}
+			if tc.progressOnly {
+				writer.created = make(chan struct{})
+				require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+					"general_setting.responses_early_ack_enabled":  "true",
+					"general_setting.responses_early_ack_delay_ms": "1",
+					"general_setting.ping_interval_enabled":        "true",
+				}))
+			}
+			wantChannels := []int{fixture.channel.Id}
+			oldRetries := common.RetryTimes
+			common.RetryTimes = 1
+			t.Cleanup(func() { common.RetryTimes = oldRetries })
+			if tc.retry {
+				primary := &model.Channel{Name: "flush-primary", Key: "test-primary", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default", Models: "ws-billing", BaseURL: fixture.channel.BaseURL, Priority: common.GetPointer(int64(5))}
+				require.NoError(t, primary.Insert())
+				wantChannels = []int{primary.Id, fixture.channel.Id}
+				t.Cleanup(func() {
+					require.NoError(t, model.DB.Where("channel_id = ?", primary.Id).Delete(&model.Ability{}).Error)
+					require.NoError(t, model.DB.Delete(primary).Error)
+				})
+			}
+			var attempts atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 && tc.retry {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, `{"error":{"type":"server_error","code":"server_error","message":"test failure"}}`)
+					return
+				}
+				if tc.progressOnly {
+					select {
+					case <-writer.created:
+					case <-time.After(3 * time.Second):
+						t.Error("gateway did not flush its acknowledgment")
+						return
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				events := []string{
+					`{"type":"response.created","response":{"id":"resp_test","output":[]}}`,
+				}
+				if tc.name == "completed" {
+					events = append(events, `{"type":"response.in_progress","response":{"id":"resp_test","status":"in_progress","output":[]}}`)
+				}
+				events = append(events, `{"type":"response.output_text.delta","item_id":"msg_test","output_index":0,"content_index":0,"delta":"private-test-answer"}`)
+				if tc.wantOK {
+					events = append(events, `{"type":"response.completed","response":{"id":"resp_test","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}`)
+				}
+				for _, event := range events {
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+				}
+			}
+			engine := gin.New()
+			engine.POST("/v1/responses", middleware.RequestId(), middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+				Relay(c, types.RelayFormatOpenAIResponses)
+			})
+			body := tc.body
+			if body == "" {
+				body = `{"model":"ws-billing","input":"private-test-question","stream":true}`
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			req.Header.Set("Content-Type", "application/json")
+
+			logFile, err := os.CreateTemp(t.TempDir(), "relay-log")
+			require.NoError(t, err)
+			common.LogWriterMu.Lock()
+			oldWriter := gin.DefaultWriter
+			gin.DefaultWriter = logFile
+			if tc.sinkPanic {
+				gin.DefaultWriter = responsesSummaryPanicWriter{logFile}
+			}
+			common.LogWriterMu.Unlock()
+			t.Cleanup(func() {
+				common.LogWriterMu.Lock()
+				gin.DefaultWriter = oldWriter
+				common.LogWriterMu.Unlock()
+				require.NoError(t, logFile.Close())
+			})
+
+			engine.ServeHTTP(writer, req)
+			data, err := os.ReadFile(logFile.Name())
+			require.NoError(t, err)
+			var records []string
+			for line := range strings.SplitSeq(string(data), "\n") {
+				if _, msg, ok := strings.Cut(line, " | responses_downstream_flush_summary "); ok {
+					records = append(records, strings.TrimSpace(msg))
+				}
+			}
+			if tc.rejectedStatus != 0 {
+				require.Equal(t, tc.rejectedStatus, writer.Code)
+				require.Zero(t, attempts.Load())
+				wantChannels = []int{}
+			}
+			if tc.omitSummary {
+				assert.Empty(t, records)
+				return
+			}
+			require.Len(t, records, 1, "%s", data)
+			type summary struct {
+				RequestID     string `json:"request_id"`
+				Attempts      int    `json:"attempts"`
+				Channels      []int  `json:"attempted_channels"`
+				Outcome       string `json:"app_outcome"`
+				AppStatus     int    `json:"app_status"`
+				HTTPStatus    int    `json:"http_status"`
+				HTTPCommitted bool   `json:"http_committed"`
+				Elapsed       *int   `json:"elapsed_ms"`
+				Ping          *int   `json:"last_ping_flush_ms"`
+				Progress      *int   `json:"last_progress_flush_ms"`
+				Text          *int   `json:"last_text_flush_ms"`
+				Business      *int   `json:"first_business_flush_ms"`
+				FirstType     string `json:"first_business_event_type"`
+				EventIssue    string `json:"last_event_issue"`
+			}
+			var got summary
+			require.NoError(t, common.UnmarshalJsonStr(records[0], &got))
+			assert.NotContains(t, records[0], "private-test-")
+			assert.NotContains(t, writer.Body.String(), "responses_downstream_flush")
+			assert.NotEmpty(t, got.RequestID)
+			assert.Equal(t, writer.Header().Get(common.RequestIdKey), got.RequestID)
+			assert.Equal(t, wantChannels, got.Channels)
+			assert.Equal(t, len(wantChannels), got.Attempts)
+			assert.Equal(t, int32(len(wantChannels)), attempts.Load())
+			require.NotNil(t, got.Elapsed)
+			assert.Equal(t, writer.Code, got.HTTPStatus)
+			assert.True(t, got.HTTPCommitted)
+			if tc.rejectedStatus != 0 {
+				assert.Equal(t, "failed", got.Outcome)
+				assert.Equal(t, tc.rejectedStatus, got.AppStatus)
+				assert.Nil(t, got.Ping)
+				assert.Nil(t, got.Progress)
+				assert.Nil(t, got.Text)
+				assert.Nil(t, got.Business)
+				return
+			}
+			assert.Equal(t, http.StatusOK, got.HTTPStatus)
+			if tc.wantOK {
+				assert.Equal(t, "completed", got.Outcome)
+				assert.Equal(t, http.StatusOK, got.AppStatus)
+				assert.Contains(t, writer.Body.String(), "event: "+completed)
+			} else {
+				assert.Equal(t, "client_disconnected", got.Outcome)
+				assert.Equal(t, 499, got.AppStatus)
+			}
+			if tc.progressOnly {
+				assert.Contains(t, writer.Body.String(), ": PING\n")
+				assert.NotContains(t, writer.Body.String(), "private-test-answer")
+				require.NotNil(t, got.Ping)
+				require.NotNil(t, got.Progress)
+				assert.LessOrEqual(t, *got.Ping, *got.Progress)
+			}
+			if tc.name == "completed" {
+				assert.Equal(t, 1, strings.Count(writer.Body.String(), "event: response.in_progress\n"))
+				require.NotNil(t, got.Progress)
+			}
+			if tc.wantText {
+				require.NotNil(t, got.Text)
+				require.NotNil(t, got.Business)
+				assert.Equal(t, textEvent, got.FirstType)
+				assert.Equal(t, *got.Business, *got.Text)
+				assert.LessOrEqual(t, *got.Text, *got.Elapsed)
+			} else {
+				assert.Nil(t, got.Text)
+				assert.Nil(t, got.Business)
+				assert.Empty(t, got.FirstType)
+			}
+			if tc.target != "" {
+				assert.Equal(t, 1, writer.writes)
+				expectedFlushes := 1
+				switch tc.action {
+				case "short":
+					expectedFlushes = 0
+					assert.Equal(t, "short_write", got.EventIssue)
+				case "flush error":
+					assert.Equal(t, "flush_error", got.EventIssue)
+				}
+				assert.Equal(t, expectedFlushes, writer.flushes)
+			}
+			if tc.progressOnly || tc.name == "cancel after text" {
+				t.Log(records[0])
+			}
 		})
 	}
 }

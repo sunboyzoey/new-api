@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -21,6 +22,60 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTieredBillingRetainsOnlyRequiredRequestBody(t *testing.T) {
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	for _, tc := range []struct {
+		name, expression    string
+		needsBody           bool
+		reservation, actual int
+	}{
+		{"tokens", `tier("base", p * 2 + c * 10)`, false, 1000, 1500},
+		{"header", `tier("base", p * 2 + c * 10) * (header("x-price") == "double" ? 2 : 1)`, false, 2000, 3000},
+		{"body", `tier("base", p * 2 + c * 10) * (param("service_tier") == "fast" ? 2 : 1)`, true, 2000, 3000},
+		{"body only at settlement", `c > 0 && param("service_tier") == "fast" ? tier("fast", p * 4 + c * 20) : tier("base", p * 2 + c * 10)`, true, 1000, 3000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expressions, err := common.Marshal(map[string]string{"memory-test": tc.expression})
+			require.NoError(t, err)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+				"billing_setting.billing_mode":    `{"memory-test":"tiered_expr"}`,
+				"billing_setting.billing_expr":    string(expressions),
+				"group_ratio_setting.group_ratio": `{"default":1}`,
+			}))
+			operation_setting.GetQuotaSetting().PreConsumeMultiplier = 1
+			for _, preloaded := range []bool{false, true} {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"service_tier":"fast","input":"image-payload"}`))
+				ctx.Request.Header.Set("Content-Type", "application/json")
+				info := &relaycommon.RelayInfo{OriginModelName: "memory-test", UserGroup: "default", UsingGroup: "default", RequestHeaders: map[string]string{"x-price": "double"}}
+				if preloaded {
+					info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(`{"service_tier":"fast"}`)}
+				}
+				price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+				require.NoError(t, err)
+				assert.Equal(t, tc.reservation, price.QuotaToPreConsume)
+				require.NotNil(t, info.BillingRequestInput)
+				assert.Equal(t, tc.needsBody, len(info.BillingRequestInput.Body) > 0)
+				if !preloaded && !tc.needsBody {
+					_, exists := ctx.Get(common.KeyBodyStorage)
+					assert.False(t, exists, "token/header pricing must not read or cache the body")
+				}
+				ok, quota, _ := service.TryTieredSettle(info, billingexpr.TokenParams{P: 1000, C: 100, Len: 1000})
+				assert.True(t, ok)
+				assert.Equal(t, tc.actual, quota)
+				if value, exists := ctx.Get(common.KeyBodyStorage); exists {
+					require.NoError(t, value.(common.BodyStorage).Close())
+				}
+			}
+		})
+	}
+}
 
 func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	gin.SetMode(gin.TestMode)

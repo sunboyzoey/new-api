@@ -34,7 +34,10 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	}
 	if !forceFormat && !thinkToContent {
 		if info.EarlyResponses != nil && info.EarlyResponses.Chat {
-			return helper.ResponseChunkData(c, dto.ResponsesStreamResponse{}, data)
+			return helper.PublicResponseChunkData(c, info, dto.ResponsesStreamResponse{}, data)
+		}
+		if service.CacheWritesWaivedForGroup(info) {
+			data = string(service.OmitCacheWriteUsageFields(common.StringToByteSlice(data)))
 		}
 		return helper.StringData(c, data)
 	}
@@ -45,7 +48,7 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	}
 
 	if !thinkToContent {
-		return helper.ObjectData(c, lastStreamResponse)
+		return helper.PublicObjectData(c, info, lastStreamResponse)
 	}
 
 	hasThinkingContent := false
@@ -73,12 +76,12 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 			}
 			info.ThinkingContentInfo.IsFirstThinkingContent = false
 			info.ThinkingContentInfo.HasSentThinkingContent = true
-			return helper.ObjectData(c, response)
+			return helper.PublicObjectData(c, info, response)
 		}
 	}
 
 	if lastStreamResponse.Choices == nil || len(lastStreamResponse.Choices) == 0 {
-		return helper.ObjectData(c, lastStreamResponse)
+		return helper.PublicObjectData(c, info, lastStreamResponse)
 	}
 
 	// Process each choice
@@ -93,7 +96,7 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 				response.Choices[j].Delta.Reasoning = nil
 			}
 			info.ThinkingContentInfo.SendLastThinkingContent = true
-			helper.ObjectData(c, response)
+			helper.PublicObjectData(c, info, response)
 		}
 
 		// Convert reasoning content to regular content if any
@@ -108,7 +111,7 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 		}
 	}
 
-	return helper.ObjectData(c, lastStreamResponse)
+	return helper.PublicObjectData(c, info, lastStreamResponse)
 }
 
 func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -461,7 +464,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		responseBody = geminiRespStr
 	}
 
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	service.IOCopyBytesGracefully(c, resp, service.FilterPublicCacheWriteUsage(info, responseBody))
 
 	return &simpleResponse.Usage, nil
 }

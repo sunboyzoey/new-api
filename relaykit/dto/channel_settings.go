@@ -12,6 +12,13 @@ import (
 )
 
 type ChannelSettings struct {
+	// CacheWriteBillingGroups lists the actual routing groups billed for OpenAI
+	// cache writes. Unlisted groups get free writes. A nil policy keeps model
+	// pricing, while an explicitly empty list makes writes free for all groups.
+	CacheWriteBillingGroups *[]string `json:"cache_write_billing_groups,omitempty"`
+	// CacheWriteBillingModels optionally limits the group policy to exact client model names.
+	// An omitted list applies to every model and an empty list matches none.
+	CacheWriteBillingModels *[]string `json:"cache_write_billing_models,omitempty"`
 	// BalanceSystem selects API-key balance queries; empty preserves provider defaults.
 	BalanceSystem             string `json:"balance_system,omitempty"`
 	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
@@ -34,6 +41,14 @@ type ChannelSettings struct {
 	// HTTP2ConnectionShards spreads HTTP/2 traffic across N independent transports
 	// (1-8). Zero/unset means 1. Ignored when HTTPProtocol is "http1".
 	HTTP2ConnectionShards int `json:"http2_connection_shards,omitempty"`
+}
+
+// CacheWriteGroupsForModel returns the configured group policy for the client model.
+func (s ChannelSettings) CacheWriteGroupsForModel(model string) *[]string {
+	if s.CacheWriteBillingModels != nil && !slices.Contains(*s.CacheWriteBillingModels, model) {
+		return nil
+	}
+	return s.CacheWriteBillingGroups
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,

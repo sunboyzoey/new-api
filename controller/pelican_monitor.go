@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
-	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -62,6 +61,15 @@ func TestPelicanTarget(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "code": "PELICAN_TARGET_NOT_FOUND", "message": "Monitoring group not found"})
 		return
 	}
+	policies, err := readPelicanPresentation(model.DB.WithContext(c.Request.Context()), config)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "Monitor presentation unavailable"})
+		return
+	}
+	if policies[target.ID].SourceTargetID != "" {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "code": "PELICAN_HISTORY_ONLY", "message": "This group uses historical drawings"})
+		return
+	}
 	payload := pelicanTargetTestPayload{TargetID: target.ID}
 	task, created, err := service.EnqueueSystemTask(manualPelicanTestHandler{}.Type(), payload)
 	if err != nil {
@@ -98,6 +106,11 @@ func (manualPelicanTestHandler) Run(ctx context.Context, task *model.SystemTask,
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, errors.New("monitoring group not found"))
 		return
 	}
+	policies, err := readPelicanPresentation(model.DB.WithContext(ctx), config)
+	if err != nil || policies[target.ID].SourceTargetID != "" {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, errors.New("live drawing unavailable for this target"))
+		return
+	}
 	runPelicanTests(ctx, task, runnerID, []pelicanGroupTarget{target})
 }
 
@@ -128,7 +141,14 @@ func (pelicanTestHandler) Run(ctx context.Context, task *model.SystemTask, runne
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 		return
 	}
-	targets := slices.DeleteFunc(config.Targets, func(t pelicanGroupTarget) bool { return !t.Enabled })
+	policies, err := readPelicanPresentation(model.DB.WithContext(ctx), config)
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	targets := slices.DeleteFunc(config.Targets, func(t pelicanGroupTarget) bool {
+		return !t.Enabled || policies[t.ID].SourceTargetID != ""
+	})
 	runPelicanTests(ctx, task, runnerID, targets)
 }
 
@@ -391,18 +411,19 @@ func pelicanCredentialEcho(output, key string) bool {
 // Public results use an explicit field allowlist. Stored errors and upstream
 // output from earlier versions can contain diagnostics supplied by a provider.
 type publicPelicanResult struct {
-	ID         int64  `json:"id"`
-	TargetID   string `json:"target_id"`
-	Group      string `json:"group"`
-	Model      string `json:"model"`
-	StartedAt  int64  `json:"started_at"`
-	FinishedAt int64  `json:"finished_at"`
-	DurationMS int64  `json:"duration_ms"`
-	Status     string `json:"status"`
-	Error      string `json:"error"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-	SVG        string `json:"svg,omitempty"`
-	HTML       string `json:"html,omitempty"`
+	ID         int64                 `json:"id"`
+	TargetID   string                `json:"target_id"`
+	Group      string                `json:"group"`
+	Model      string                `json:"model"`
+	StartedAt  int64                 `json:"started_at"`
+	FinishedAt int64                 `json:"finished_at"`
+	DurationMS int64                 `json:"duration_ms"`
+	Status     string                `json:"status"`
+	Error      string                `json:"error"`
+	HTTPStatus int                   `json:"http_status,omitempty"`
+	SVG        string                `json:"svg,omitempty"`
+	HTML       string                `json:"html,omitempty"`
+	History    *publicPelicanHistory `json:"history,omitempty"`
 }
 
 func publicPelicanMetadata(row *model.PelicanTestResult) publicPelicanResult {
@@ -444,8 +465,50 @@ func GetPelicanResults(c *gin.Context) {
 		c.JSON(503, gin.H{"success": false, "message": "Monitor configuration unavailable"})
 		return
 	}
-	allowed := db.Where("1 = 0")
+	policies, err := readPelicanPresentation(db, config)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "Monitor presentation unavailable"})
+		return
+	}
+	now := time.Now()
 	requested := c.Query("target")
+	items, hasMore, nextBefore, err := readPublicPelicanPage(db, config, policies, requested, before, now)
+	if err != nil {
+		if errors.Is(err, errPelicanCursor) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid cursor"})
+		} else {
+			common.ApiError(c, errors.New("test results unavailable"))
+		}
+		return
+	}
+	historical := make(map[string][]publicPelicanResult)
+	if requested == "" {
+		for _, target := range config.Targets {
+			if policies[target.ID].SourceTargetID == "" {
+				continue
+			}
+			samples, _, _, err := readPublicPelicanPage(db, config, policies, target.ID, 0, now)
+			if err != nil {
+				common.ApiError(c, errors.New("historical drawings unavailable"))
+				return
+			}
+			historical[target.ID] = samples
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"items": items, "historical_items": historical, "has_more": hasMore, "next_before": nextBefore, "interval_minutes": 10, "enabled": config.Enabled && common.GetEnvOrDefaultBool("PELICAN_TEST_ENABLED", true)}})
+}
+
+var errPelicanCursor = errors.New("invalid pelican cursor")
+
+// Both the homepage and per-group history use the same binding, sanitation and cursor rules.
+func readPublicPelicanPage(db *gorm.DB, config pelicanGroupConfig, policies map[string]pelicanPresentationPolicy, requested string, before int64, now time.Time) ([]publicPelicanResult, bool, int64, error) {
+	policy := policies[requested]
+	destination, _ := config.targetByID(requested)
+	if policy.SourceTargetID != "" {
+		requested = policy.SourceTargetID
+	}
+	allowed := db.Where("1 = 0")
 	targets := make(map[string]pelicanGroupTarget, len(config.Targets))
 	for _, target := range config.Targets {
 		if requested != "" && target.ID != requested {
@@ -462,22 +525,32 @@ func GetPelicanResults(c *gin.Context) {
 		targets[target.ID] = target
 	}
 	query := db.Model(&model.PelicanTestResult{}).Omit("output", "task_id", "channel_id", "channel_name").Where("template_version IN ?", pelicanGroupTemplates).Where(allowed)
+	var sourceFinishedAt int64
+	if policy.SourceTargetID != "" {
+		query = query.Where("status = ? AND model IN ?", "pending_review", destination.Models).Where("svg <> ?", "")
+		var latest model.PelicanTestResult
+		err := query.Session(&gorm.Session{}).Select("finished_at").Order("started_at desc").Order("id desc").Take(&latest).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false, 0, err
+		}
+		sourceFinishedAt = latest.FinishedAt
+	}
 	if before > 0 {
 		var anchor model.PelicanTestResult
 		if err := query.Session(&gorm.Session{}).Select("id", "started_at").First(&anchor, before).Error; err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid cursor"})
-			return
+			return nil, false, 0, errPelicanCursor
 		}
 		query = query.Where("started_at < ? OR (started_at = ? AND id < ?)", anchor.StartedAt, anchor.StartedAt, anchor.ID)
 	}
 	var results []model.PelicanTestResult
 	if err := query.Order("started_at desc").Order("id desc").Limit(21).Find(&results).Error; err != nil {
-		common.ApiError(c, fmt.Errorf("test results unavailable"))
-		return
+		return nil, false, 0, err
 	}
 	hasMore := len(results) > 20
+	nextBefore := int64(0)
 	if hasMore {
 		results = results[:20]
+		nextBefore = results[len(results)-1].ID
 	}
 	items := make([]publicPelicanResult, 0, len(results))
 	keys := make(map[string]string)
@@ -514,8 +587,17 @@ func GetPelicanResults(c *gin.Context) {
 		}
 		items = append(items, item)
 	}
-	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"items": items, "has_more": hasMore, "interval_minutes": 10, "enabled": config.Enabled && common.GetEnvOrDefaultBool("PELICAN_TEST_ENABLED", true)}})
+	if policy.SourceTargetID != "" {
+		// Sharing a source gives peers distinct leading samples, independent of config order.
+		peerOrdinal := 0
+		for id, peer := range policies {
+			if id < destination.ID && peer.SourceTargetID == policy.SourceTargetID {
+				peerOrdinal++
+			}
+		}
+		items = projectPelicanHistory(items, destination, policy.public(destination.ID, now).UpdatedAt, sourceFinishedAt, peerOrdinal)
+	}
+	return items, hasMore, nextBefore, nil
 }
 
 type pelicanTrendPoint struct {
@@ -540,20 +622,27 @@ func GetPelicanGroups(c *gin.Context) {
 		c.JSON(503, gin.H{"success": false, "message": "Monitor configuration unavailable"})
 		return
 	}
+	policies, err := readPelicanPresentation(model.DB.WithContext(c.Request.Context()), config)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "Monitor presentation unavailable"})
+		return
+	}
+	now := time.Now()
 	type groupSummary struct {
-		ID            string                   `json:"id"`
-		Group         string                   `json:"group"`
-		Models        []string                 `json:"models"`
-		Enabled       bool                     `json:"enabled"`
-		GroupVerified bool                     `json:"group_verified"`
-		Latest        *publicPelicanResult     `json:"latest"`
-		ModelResults  []publicPelicanResult    `json:"model_results"`
-		Cache         service.GroupCacheHealth `json:"cache"`
-		CacheSource   string                   `json:"cache_source"`
-		ErrorRate     *float64                 `json:"error_rate"`
-		Trend         []pelicanTrendPoint      `json:"trend"`
-		FinishedAt    int64                    `json:"finished_at"`
-		Truncated     bool                     `json:"truncated"`
+		ID            string                     `json:"id"`
+		Group         string                     `json:"group"`
+		Models        []string                   `json:"models"`
+		Enabled       bool                       `json:"enabled"`
+		GroupVerified bool                       `json:"group_verified"`
+		Latest        *publicPelicanResult       `json:"latest"`
+		ModelResults  []publicPelicanResult      `json:"model_results"`
+		Cache         service.GroupCacheHealth   `json:"cache"`
+		CacheSource   string                     `json:"cache_source"`
+		ErrorRate     *float64                   `json:"error_rate"`
+		Trend         []pelicanTrendPoint        `json:"trend"`
+		FinishedAt    int64                      `json:"finished_at"`
+		Truncated     bool                       `json:"truncated"`
+		Presentation  *publicPelicanPresentation `json:"presentation,omitempty"`
 	}
 	items := make([]groupSummary, 0, len(config.Targets))
 	ids := make([]string, 0, len(config.Targets))
@@ -594,6 +683,7 @@ func GetPelicanGroups(c *gin.Context) {
 			ID: target.ID, Group: target.Group, Models: target.Models, Enabled: target.Enabled,
 			ModelResults: []publicPelicanResult{}, Cache: service.GroupCacheHealth{Group: target.Group},
 			CacheSource: "probe", Truncated: truncated, FinishedAt: finishedAt, Trend: []pelicanTrendPoint{},
+			Presentation: policies[target.ID].public(target.ID, now),
 		}
 		isLocal := localPelicanTarget(target)
 		seen := make(map[string]bool, len(target.Models))
@@ -672,6 +762,27 @@ func GetPelicanGroups(c *gin.Context) {
 		}
 		if summary.CacheSource == "probe" || (summary.CacheSource == "local" && localErrorRateAvailable) {
 			summary.ErrorRate = service.SamplePercentage(summary.Cache.Errors, summary.Cache.Requests)
+		}
+		if policies[target.ID].SourceTargetID != "" {
+			summary.Enabled = false
+			historical, _, _, err := readPublicPelicanPage(model.DB.WithContext(c.Request.Context()), config, policies, target.ID, 0, now)
+			if err != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "Historical drawings unavailable"})
+				return
+			}
+			summary.Latest, summary.ModelResults = nil, []publicPelicanResult{}
+			seen := make(map[string]bool)
+			for _, item := range historical {
+				if seen[item.Model] {
+					continue
+				}
+				seen[item.Model] = true
+				item.SVG, item.HTML = "", ""
+				summary.ModelResults = append(summary.ModelResults, item)
+				if summary.Latest == nil {
+					summary.Latest = &item
+				}
+			}
 		}
 		items = append(items, summary)
 	}

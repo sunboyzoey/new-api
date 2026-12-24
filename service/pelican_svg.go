@@ -196,7 +196,7 @@ func validPelicanPathAnimation(attrs []xml.Attr) bool {
 
 // Generated documents use a passive HTML shell around one animated drawing.
 // Never copy model-provided HTML into the public preview.
-var pelicanHTMLStart = regexp.MustCompile(`(?i)^<!doctype\s+html\s*>\s*<html(?:\s+lang=(?:"[a-z0-9-]+"|'[a-z0-9-]+'))?\s*>\s*(?:<head>\s*(?:<meta\s+charset=(?:"utf-8"|'utf-8'|utf-8)\s*/?>\s*)?(?:<title>[^<>]*</title>\s*)?</head>\s*)?<body>\s*`)
+var pelicanHTMLStart = regexp.MustCompile(`(?i)^<!doctype\s+html\s*>\s*<html(?:\s+lang=(?:"[a-z0-9-]+"|'[a-z0-9-]+'))?\s*>\s*(?:<head>\s*(?:(?:<meta\s+charset=(?:"utf-8"|'utf-8'|utf-8)\s*/?>|<meta\s+name=(?:"viewport"|'viewport')\s+content=(?:"[a-z0-9=., \t-]+"|'[a-z0-9=., \t-]+')\s*/?>|<title>[^<>]*</title>)\s*){0,4}</head>\s*)?<body>\s*`)
 var pelicanHTMLEnd = regexp.MustCompile(`(?i)\s*</body>\s*</html>$`)
 
 func PelicanDrawingFromHTML(output string) (string, error) {
@@ -262,7 +262,7 @@ func validatePelicanSVG(output string, requireMotion bool) (string, error) {
 	}
 	svg := output[start : end+6]
 	elementsAllowed := " svg g defs path rect circle ellipse line polyline polygon text tspan title desc linearGradient radialGradient stop clipPath mask use symbol "
-	attributesAllowed := " xmlns id viewBox width height x y x1 y1 x2 y2 cx cy r rx ry d points fill fill-rule fill-opacity stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-opacity opacity transform font-family font-size font-weight text-anchor dominant-baseline dx dy offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod clip-path clip-rule mask href preserveAspectRatio role aria-label aria-labelledby aria-describedby version "
+	attributesAllowed := " xmlns id viewBox width height x y x1 y1 x2 y2 cx cy r rx ry d points fill fill-rule fill-opacity stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-opacity opacity transform font-family font-size font-weight letter-spacing text-anchor dominant-baseline dx dy offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod clip-path clip-rule mask href preserveAspectRatio role aria-label aria-labelledby aria-describedby version "
 	decoder := xml.NewDecoder(strings.NewReader(svg))
 	elements := 0
 	hasNamespace := false

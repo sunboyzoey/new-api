@@ -32,7 +32,11 @@ import dayjs from '@/lib/dayjs'
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
-import { formatModelName, parseLogOther } from '../lib/format'
+import {
+  formatModelName,
+  getReportedCacheWriteTokens,
+  parseLogOther,
+} from '../lib/format'
 import {
   getLogTypeConfig,
   isDisplayableLogType,
@@ -129,11 +133,7 @@ export function CommonLogMobileCard<TData>(props: {
   const channelCell = props.cells.get('channel')
   const ticketCell = props.cells.get('codex_ticket')
   const cacheRead = other?.cache_tokens || 0
-  const cacheWrite =
-    (other?.cache_creation_tokens_5m || 0) +
-      (other?.cache_creation_tokens_1h || 0) ||
-    other?.cache_creation_tokens ||
-    0
+  const cacheWrite = getReportedCacheWriteTokens(other)
   const showTokens =
     displayable &&
     props.cells.has('prompt_tokens') &&

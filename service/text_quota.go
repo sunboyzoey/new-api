@@ -218,9 +218,8 @@ func composeTieredTextQuota(relayInfo *relaycommon.RelayInfo, summary textQuotaS
 	return total
 }
 
-// calculateTextQuotaSummary expects a usage already remapped by
-// effectiveBillingUsage; PostTextConsumeQuota performs that remap once and shares
-// the result with tiered billing, affinity observation and logging.
+// calculateTextQuotaSummary expects the canonical, group-priced usage also
+// passed to expression settlement.
 func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage) textQuotaSummary {
 	summary := textQuotaSummary{
 		ModelName:            relayInfo.GetBillingModelName(),
@@ -386,19 +385,29 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
-	billingUsage := effectiveBillingUsage(usage)
+	reportedUsage := effectiveBillingUsage(usage)
+	billingUsage, freeWrites, writeBilling := groupBillingUsage(relayInfo, reportedUsage)
 	if usage == nil {
 		extraContent = append(extraContent, "上游无计费信息")
 	}
 	if originUsage != nil {
-		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, billingUsage, relayInfo.GetFinalRequestRelayFormat())
+		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, reportedUsage, relayInfo.GetFinalRequestRelayFormat())
 	}
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
-	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
+	summaryUsage := billingUsage
+	if freeWrites > 0 && !relayInfo.PriceData.UsePrice {
+		meteredUsage := *billingUsage
+		meteredUsage.PromptTokens -= freeWrites
+		summaryUsage = &meteredUsage
+	}
+	summary := calculateTextQuotaSummary(ctx, relayInfo, summaryUsage)
+	if summaryUsage != billingUsage {
+		summary.PromptTokens += freeWrites
+		summary.TotalTokens += freeWrites
+	}
 
 	var tieredResult *billingexpr.TieredResult
-	var tieredTokens billingexpr.TokenParams
 	tieredBillingApplied := false
 	snap := relayInfo.TieredBillingSnapshot
 	// Providers normally estimate missing usage before settlement. Preserve the
@@ -412,8 +421,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 		}
-		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
-		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
+		tieredTokens := BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
+		tieredOk, tieredQuota, tieredRes := settleTieredCacheWriteUsage(relayInfo, tieredTokens, freeWrites)
 		if tieredOk {
 			tieredBillingApplied = true
 			tieredResult = tieredRes
@@ -507,11 +516,19 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other.SetPublic("cache_creation_ratio_1h", summary.CacheCreationRatio1h)
 	}
 	cacheWriteTokens := cacheWriteTokensTotal(summary)
+	if writeBilling != "" {
+		// Cache health uses the reported count, including waived writes.
+		cacheWriteTokens = reportedUsage.PromptTokensDetails.CacheCreationTokensTotal()
+		other.SetPublic("cache_write_billing", writeBilling)
+	}
 	if cacheWriteTokens > 0 {
 		// cache_write_tokens: normalized cache creation total for UI display.
 		// If split 5m/1h values are present, this is their sum; otherwise it falls back
 		// to cache_creation_tokens.
 		other.SetPublic("cache_write_tokens", cacheWriteTokens)
+	}
+	if freeWrites > 0 {
+		other.SetPublic("free_cache_write_tokens", freeWrites)
 	}
 	if relayInfo.GetFinalRequestRelayFormat() != types.RelayFormatClaude && billingUsage != nil && billingUsage.UsageSource != "" && billingUsage.InputTokens > 0 {
 		// input_tokens_total: explicit normalized total input used by the usage log UI.

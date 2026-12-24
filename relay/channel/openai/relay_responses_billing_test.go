@@ -36,6 +36,105 @@ type responsesDeliveryWriter struct {
 	afterFlush context.CancelFunc
 }
 
+func TestNativeOpenAICacheWriteVisibility(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	allowed := []string{"GPT_Pro"}
+	const detailWrites = `,"cache_write_tokens":15,"cached_creation_tokens":15,"cacheWriteTokens":0,"cache_write_tokens_details":{"ttl_30m_tokens":15}`
+	const rootWrites = `,"cache_creation_input_tokens":15,"cache_creation":{"ephemeral_5m_input_tokens":15}`
+	const sidecarWrites = `,"cache_write_tokens":9,"cacheCreationTokens":0,"cache_creation_tokens_details":{"short":9}`
+	const sidecar = `,"billing_usage":{"source":"oai_responses","semantic":"openai","openai_usage":{"prompt_tokens":80,"prompt_tokens_details":{"cached_tokens":20` + sidecarWrites + `}}}`
+	const details = `{"cached_tokens":30` + detailWrites + `}`
+	const chatUsage = `{"prompt_tokens":100,"completion_tokens":2,"total_tokens":102,"prompt_tokens_details":` + details + rootWrites + sidecar + `}`
+	const responsesUsage = `{"input_tokens":100,"output_tokens":2,"total_tokens":102,"input_tokens_details":` + details + rootWrites + sidecar + `}`
+	const chatMessage = `{"role":"assistant","content":"keep cache_write_tokens in this text"}`
+	const response = `{"object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"keep cache_write_tokens in this text"}]}],"metadata":{"cache_write_tokens":"keep"},"usage":` + responsesUsage + `}`
+	for _, api := range []struct {
+		name, path string
+		format     types.RelayFormat
+		mode       int
+		stream     bool
+		payloads   []string
+	}{
+		{"chat JSON", "/v1/chat/completions", types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions, false, []string{
+			`{"object":"chat.completion","choices":[{"index":0,"message":` + chatMessage + `,"finish_reason":"stop"}],"usage":` + chatUsage + `}`,
+		}},
+		{"chat SSE", "/v1/chat/completions", types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions, true, []string{
+			`{"object":"chat.completion.chunk","choices":[{"index":0,"delta":` + chatMessage + `,"finish_reason":"stop"}],"usage":` + chatUsage + `}`,
+			`{"object":"chat.completion.chunk","choices":[],"usage":` + chatUsage + `}`,
+		}},
+		{"responses JSON", "/v1/responses", types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses, false, []string{response}},
+		{"responses SSE", "/v1/responses", types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses, true, []string{
+			`{"type":"response.output_text.delta","delta":"keep cache_write_tokens in this text"}`,
+			`{"type":"response.completed","response":` + response + `}`,
+		}},
+	} {
+		for _, tc := range []struct {
+			name, group string
+			groups      *[]string
+			hide        bool
+		}{
+			{"listed", "GPT_Pro", &allowed, false},
+			{"unlisted", "GPT PRO (退款流)", &allowed, true},
+			{"unlisted fast group", "GPT PRO (8倍速)", &allowed, true},
+			{"unconfigured", "GPT PRO (退款流)", nil, false},
+		} {
+			t.Run(api.name+"/"+tc.name, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, api.path, nil)
+				info := &relaycommon.RelayInfo{
+					RelayMode: api.mode, RelayFormat: api.format, IsStream: api.stream,
+					DisablePing: true, ShouldIncludeUsage: true,
+					UsingGroup: tc.group, UserGroup: "GPT_Pro", OriginModelName: "test-model",
+					ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "test-model",
+						ChannelSetting: dto.ChannelSettings{CacheWriteBillingGroups: tc.groups}},
+				}
+				body := api.payloads[0]
+				contentType := "application/json"
+				if api.stream {
+					body = "data: " + strings.Join(api.payloads, "\n\ndata: ") + "\n\ndata: [DONE]\n\n"
+					contentType = "text/event-stream"
+				}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body))}
+				result, apiErr := (&Adaptor{}).DoResponse(c, resp, info)
+				require.Nil(t, apiErr)
+				usage, ok := result.(*dto.Usage)
+				require.True(t, ok)
+				require.NotNil(t, usage)
+				assert.Equal(t, 100, usage.PromptTokens)
+				assert.Equal(t, 2, usage.CompletionTokens)
+				assert.Equal(t, 30, usage.PromptTokensDetails.CachedTokens)
+				assert.Equal(t, 15, usage.PromptTokensDetails.CacheCreationTokensTotal(), "settlement must retain the original writes")
+				require.NotNil(t, usage.BillingUsage)
+				native, ok := usage.BillingUsage.CanonicalUsage()
+				require.True(t, ok)
+				assert.Equal(t, 80, native.PromptTokens)
+				assert.Equal(t, 20, native.PromptTokensDetails.CachedTokens)
+				assert.Equal(t, 9, native.PromptTokensDetails.CacheCreationTokensTotal())
+
+				public := []string{w.Body.String()}
+				if api.stream {
+					public = nil
+					for line := range strings.SplitSeq(w.Body.String(), "\n") {
+						if payload, found := strings.CutPrefix(line, "data: "); found && payload != "[DONE]" {
+							public = append(public, payload)
+						}
+					}
+				}
+				require.Len(t, public, len(api.payloads))
+				for i, want := range api.payloads {
+					if tc.hide {
+						want = strings.NewReplacer(detailWrites, "", rootWrites, "", sidecarWrites, "").Replace(want)
+					}
+					assert.JSONEq(t, want, public[i])
+				}
+			})
+		}
+	}
+}
+
 func (w *responsesDeliveryWriter) Write(p []byte) (int, error) {
 	if w.writeErr != nil {
 		return 0, w.writeErr
@@ -640,6 +739,7 @@ func TestResponsesProgressiveAttemptDelivery(t *testing.T) {
 	const incomplete = `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},` + usage + `}}`
 	const search = `{"type":"response.output_item.added","item":{"type":"web_search_call","id":"item_1"}}`
 	const external = `{"type":"response.output_item.added","item":{"type":"mcp_call","id":"item_2"}}`
+	const emptyToolProgress = `{"type":"response.in_progress","response":{"id":"resp_tool","status":"in_progress","output":[]}}`
 	for _, tc := range []struct {
 		name   string
 		events []string
@@ -648,6 +748,7 @@ func TestResponsesProgressiveAttemptDelivery(t *testing.T) {
 		retry  bool
 	}{
 		{"numbered keepalive before upstream failure", []string{`{"type":"keepalive","sequence_number":1}`, failed}, "", true, true},
+		{"withheld tool arguments leave an empty progress prelude retryable", []string{emptyToolProgress, emptyToolProgress, failed}, `[{"type":"function","name":"read_fixture"}]`, true, true},
 		{"heartbeat after search progress", []string{search, `{"sequence_number":1,"type":"heartbeat"}`, failed}, "", true, true},
 		{"keepalive with an external action blocks replay", []string{delta, `{"type":"keepalive","item":{"type":"mcp_call"}}`, failed}, "", true, false},
 		{"unknown event of the same length blocks replay", []string{delta, `{"type":"newaction","sequence_number":1}`, failed}, "", true, false},

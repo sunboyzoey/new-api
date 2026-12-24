@@ -82,6 +82,8 @@ const CONFIGURATION_BLOCKS = {
     section: 'other',
     fields: [
       'balance_system',
+      'cache_write_billing_groups',
+      'cache_write_billing_models',
       'proxy',
       'http_protocol',
       'http2_connection_shards',
@@ -174,6 +176,7 @@ export function getChannelConfigurationState(
     ),
     extraSettings: Boolean(
       values.balance_system ||
+      values.cache_write_billing_groups != null ||
       values.proxy?.trim() ||
       (values.http_protocol && values.http_protocol !== 'auto') ||
       (values.http2_connection_shards ?? 1) > 1 ||

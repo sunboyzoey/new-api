@@ -7,6 +7,9 @@ import (
 
 // PerformanceSetting 性能设置配置
 type PerformanceSetting struct {
+	// MaxRelayConcurrency caps active relay requests per process, independently
+	// of resource monitoring. Zero disables the limit.
+	MaxRelayConcurrency int `json:"max_relay_concurrency"`
 	// DiskCacheEnabled 是否启用磁盘缓存（磁盘换内存）
 	DiskCacheEnabled bool `json:"disk_cache_enabled"`
 	// DiskCacheThresholdMB 触发磁盘缓存的请求体大小阈值（MB）
@@ -56,10 +59,11 @@ func syncToCommon() {
 	})
 
 	common.SetPerformanceMonitorConfig(common.PerformanceMonitorConfig{
-		Enabled:         performanceSetting.MonitorEnabled,
-		CPUThreshold:    performanceSetting.MonitorCPUThreshold,
-		MemoryThreshold: performanceSetting.MonitorMemoryThreshold,
-		DiskThreshold:   performanceSetting.MonitorDiskThreshold,
+		MaxRelayConcurrency: performanceSetting.MaxRelayConcurrency,
+		Enabled:             performanceSetting.MonitorEnabled,
+		CPUThreshold:        performanceSetting.MonitorCPUThreshold,
+		MemoryThreshold:     performanceSetting.MonitorMemoryThreshold,
+		DiskThreshold:       performanceSetting.MonitorDiskThreshold,
 	})
 }
 

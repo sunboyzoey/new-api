@@ -34,9 +34,6 @@ const (
 )
 
 var (
-	channelAffinityCacheOnce sync.Once
-	channelAffinityCache     *cachex.HybridCache[int]
-
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
 
@@ -81,34 +78,35 @@ type ChannelAffinityCacheStats struct {
 	CacheAlgo     string         `json:"cache_algo"`
 }
 
-func getChannelAffinityCache() *cachex.HybridCache[int] {
-	channelAffinityCacheOnce.Do(func() {
-		setting := operation_setting.GetChannelAffinitySetting()
-		capacity := setting.MaxEntries
-		if capacity <= 0 {
-			capacity = 100_000
-		}
-		defaultTTLSeconds := setting.DefaultTTLSeconds
-		if defaultTTLSeconds <= 0 {
-			defaultTTLSeconds = 3600
-		}
+var getChannelAffinityCache = sync.OnceValue(func() *cachex.HybridCache[int] {
+	return newChannelAffinityCache(channelAffinityCacheNamespace)
+})
 
-		channelAffinityCache = cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
-			Namespace: cachex.Namespace(channelAffinityCacheNamespace),
-			Redis:     common.RDB,
-			RedisEnabled: func() bool {
-				return common.RedisEnabled && common.RDB != nil
-			},
-			RedisCodec: cachex.IntCodec{},
-			Memory: func() *hot.HotCache[string, int] {
-				return hot.NewHotCache[string, int](hot.LRU, capacity).
-					WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
-					WithJanitor().
-					Build()
-			},
-		})
+func newChannelAffinityCache(namespace string) *cachex.HybridCache[int] {
+	setting := operation_setting.GetChannelAffinitySetting()
+	capacity := setting.MaxEntries
+	if capacity <= 0 {
+		capacity = 100_000
+	}
+	defaultTTLSeconds := setting.DefaultTTLSeconds
+	if defaultTTLSeconds <= 0 {
+		defaultTTLSeconds = 3600
+	}
+
+	return cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+		Namespace: cachex.Namespace(namespace),
+		Redis:     common.RDB,
+		RedisEnabled: func() bool {
+			return common.RedisEnabled && common.RDB != nil
+		},
+		RedisCodec: cachex.IntCodec{},
+		Memory: func() *hot.HotCache[string, int] {
+			return hot.NewHotCache[string, int](hot.LRU, capacity).
+				WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
+				WithJanitor().
+				Build()
+		},
 	})
-	return channelAffinityCache
 }
 
 func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
@@ -148,6 +146,15 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 	if err != nil {
 		common.SysError(fmt.Sprintf("channel affinity cache list keys failed: err=%v", err))
 		keys = nil
+	}
+	if firstHopCanary().Percent > 0 {
+		privateKeys, err := firstHopAffinityCache().Keys()
+		if err != nil {
+			common.SysError(fmt.Sprintf("first-hop affinity cache list failed: err=%v", err))
+		}
+		for _, k := range privateKeys {
+			keys = append(keys, channelAffinityCacheNamespace+":"+strings.TrimPrefix(k, firstHopCacheNamespace+":"))
+		}
 	}
 	total := len(keys)
 	unknown := 0
@@ -199,18 +206,23 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 }
 
 func ClearChannelAffinityCacheAll() int {
-	cache := getChannelAffinityCache()
-	keys, err := cache.Keys()
-	if err != nil {
-		common.SysError(fmt.Sprintf("channel affinity cache list keys failed: err=%v", err))
-		keys = nil
+	caches := []*cachex.HybridCache[int]{getChannelAffinityCache()}
+	if firstHopCanary().Percent > 0 {
+		caches = append(caches, firstHopAffinityCache())
 	}
-	if len(keys) > 0 {
+	total := 0
+	for _, cache := range caches {
+		keys, err := cache.Keys()
+		if err != nil {
+			common.SysError(fmt.Sprintf("channel affinity cache list keys failed: err=%v", err))
+			continue
+		}
 		if _, err := cache.DeleteMany(keys); err != nil {
 			common.SysError(fmt.Sprintf("channel affinity cache delete many failed: err=%v", err))
 		}
+		total += len(keys)
 	}
-	return len(keys)
+	return total
 }
 
 func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
@@ -244,6 +256,10 @@ func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
 	deleted, err := cache.DeleteByPrefix(ruleName)
 	if err != nil {
 		return 0, err
+	}
+	if firstHopCanary().Percent > 0 {
+		privateDeleted, err := firstHopAffinityCache().DeleteByPrefix(ruleName)
+		return deleted + privateDeleted, err
 	}
 	return deleted, nil
 }
@@ -597,7 +613,7 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		cacheKeyFull := channelAffinityCacheNamespace + ":" + cacheKeySuffix
 		state.SessionMode, state.SessionModeSource = EffectiveSessionMode(setting, rule)
 		state.RuleName = rule.Name
-		setChannelAffinityContext(c, channelAffinityMeta{
+		meta := channelAffinityMeta{
 			CacheKey:       cacheKeyFull,
 			TTLSeconds:     ttlSeconds,
 			RuleName:       rule.Name,
@@ -611,11 +627,16 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			UsingGroup:     usingGroup,
 			ModelName:      modelName,
 			RequestPath:    path,
-		})
+		}
+		setChannelAffinityContext(c, meta)
 
 		state.AddEvent(PolicyEvent{Decision: PolicyDecision{Action: "match", Reason: "session_rule_matched", Source: "session_rule"}})
 		if state.SessionMode == "off" {
 			return 0, false
+		}
+		privateID, eligible := lookupFirstHopSession(c, meta)
+		if privateID > 0 {
+			return privateID, true
 		}
 		cache := getChannelAffinityCache()
 		channelID, found, err := cache.Get(cacheKeySuffix)
@@ -625,6 +646,9 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		}
 		if found {
 			return channelID, true
+		}
+		if eligible {
+			c.Set(responsesAffinityMiss, true)
 		}
 		return 0, false
 	}
@@ -652,6 +676,11 @@ func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 	if c == nil {
 		return false
+	}
+	if key := c.GetString(responsesCanarySession); key != "" && c.GetInt(responsesCanaryChannel) > 0 {
+		deleted, err := firstHopAffinityCache().DeleteMany([]string{key})
+		c.Set(ginKeyChannelAffinitySkipRetry, false)
+		return err == nil && len(deleted) == 1 && deleted[cachex.Namespace(firstHopCacheNamespace).FullKey(key)]
 	}
 	cacheKey, _, ok := getChannelAffinityContext(c)
 	if !ok || cacheKey == "" {
@@ -752,6 +781,9 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	}
 	if ttlSeconds <= 0 {
 		ttlSeconds = 3600
+	}
+	if recordFirstHopSession(c, channelID, ttlSeconds) {
+		return
 	}
 	cache := getChannelAffinityCache()
 	if err := cache.SetWithTTL(cacheKey, channelID, time.Duration(ttlSeconds)*time.Second); err != nil {

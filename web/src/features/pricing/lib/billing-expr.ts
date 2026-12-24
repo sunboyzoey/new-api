@@ -51,6 +51,7 @@ export type BillingVar = {
   label: string
   shortLabel: string
   side: 'input' | 'output' | 'condition'
+  cacheWrite?: boolean
   isBase?: boolean
   isConditionOnly?: boolean
   group?: string
@@ -96,6 +97,7 @@ export const BILLING_VARS: BillingVar[] = [
   {
     key: 'cc',
     field: 'cacheCreatePrice',
+    cacheWrite: true,
     tierField: 'cache_create_unit_cost',
     label: 'Cache create price',
     shortLabel: 'Cache Write',
@@ -114,9 +116,20 @@ export const BILLING_VARS: BillingVar[] = [
   {
     key: 'cc1h',
     field: 'cacheCreate1hPrice',
+    cacheWrite: true,
     tierField: 'cache_create_1h_unit_cost',
     label: 'Cache create (1h) price',
     shortLabel: 'Cache Write (1h)',
+    side: 'input',
+    group: 'cache',
+  },
+  {
+    key: 'cc12h',
+    field: 'cacheCreate12hPrice',
+    cacheWrite: true,
+    tierField: 'cache_create_12h_unit_cost',
+    label: 'Cache create (12h) price',
+    shortLabel: 'Cache Write (12h)',
     side: 'input',
     group: 'cache',
   },

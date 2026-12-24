@@ -2,6 +2,7 @@ package helper
 
 import (
 	"errors"
+	"time"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -11,8 +12,26 @@ import (
 // to record soft errors, signal fatal stops, or mark normal completion.
 // StreamScannerHandler checks IsStopped() after each callback invocation.
 type StreamResult struct {
-	status  *relaycommon.StreamStatus
-	stopped bool
+	status     *relaycommon.StreamStatus
+	stopped    bool
+	flushTimer *time.Timer
+	flushDue   <-chan time.Time
+	flush      func()
+}
+
+// ScheduleFlush runs a pending write on the same serialized consumer as SSE
+// frames, including when the upstream is silent. Call only from a frame handler.
+func (r *StreamResult) ScheduleFlush(after time.Duration, flush func()) {
+	r.CancelFlush()
+	r.flushTimer = time.NewTimer(after)
+	r.flushDue, r.flush = r.flushTimer.C, flush
+}
+
+func (r *StreamResult) CancelFlush() {
+	if r.flushTimer != nil {
+		r.flushTimer.Stop()
+		r.flushTimer, r.flushDue, r.flush = nil, nil, nil
+	}
 }
 
 func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {

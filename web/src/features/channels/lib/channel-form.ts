@@ -261,6 +261,8 @@ export const channelFormSchema = z
     batch_add_set_key_prefix_2_name: z.boolean().optional(),
     key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
     // Channel extra settings (stored in setting JSON, not sent directly)
+    cache_write_billing_groups: z.array(z.string()).nullish(),
+    cache_write_billing_models: z.array(z.string()).nullish(),
     force_format: z.boolean().optional(),
     thinking_to_content: z.boolean().optional(),
     proxy: z
@@ -456,6 +458,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   batch_add_set_key_prefix_2_name: false,
   key_mode: 'append',
   // Channel extra settings
+  cache_write_billing_groups: null,
+  cache_write_billing_models: null,
   force_format: false,
   thinking_to_content: false,
   proxy: '',
@@ -499,6 +503,8 @@ export function transformChannelToFormDefaults(
 ): ChannelFormValues {
   // Parse channel extra settings from setting field
   let extraSettings = {
+    cache_write_billing_groups: null as string[] | null,
+    cache_write_billing_models: null as string[] | null,
     task_plugin_key: '',
     task_extend_plugin_keys: [] as string[],
     force_format: false,
@@ -521,6 +527,16 @@ export function transformChannelToFormDefaults(
         parsed.http2_connection_shards
       )
       extraSettings = {
+        cache_write_billing_groups: Array.isArray(
+          parsed.cache_write_billing_groups
+        )
+          ? parsed.cache_write_billing_groups
+          : null,
+        cache_write_billing_models: Array.isArray(
+          parsed.cache_write_billing_models
+        )
+          ? parsed.cache_write_billing_models
+          : null,
         task_plugin_key: parsed.task_plugin_key || '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
         force_format: parsed.force_format || false,
@@ -652,6 +668,10 @@ export function transformChannelToFormDefaults(
  */
 export function buildSettingJSON(formData: ChannelFormValues): string {
   const settingObj: Record<string, unknown> = {
+    cache_write_billing_groups:
+      formData.cache_write_billing_groups ?? undefined,
+    cache_write_billing_models:
+      formData.cache_write_billing_models ?? undefined,
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN
         ? formData.task_plugin_key?.trim() || ''

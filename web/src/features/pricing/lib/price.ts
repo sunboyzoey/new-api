@@ -63,7 +63,8 @@ export function stripTrailingZeros(formatted: string): string {
 function calculateTokenPrice(
   model: PricingModel,
   type: PriceType,
-  ratio: number
+  ratio: number,
+  group?: string
 ): number {
   const base = model.model_ratio * 2 * ratio
 
@@ -77,6 +78,7 @@ function calculateTokenPrice(
         ? base * Number(model.cache_ratio)
         : Number.NaN
     case 'create_cache':
+      if (group && model.cache_write_free_groups?.includes(group)) return 0
       return hasRatio(model.create_cache_ratio)
         ? base * Number(model.create_cache_ratio)
         : Number.NaN
@@ -157,7 +159,12 @@ export function formatPrice(
 
   const displayGroupRatio = getDisplayGroupRatio(model, selectedGroup)
 
-  let priceInUSD = calculateTokenPrice(model, type, displayGroupRatio)
+  let priceInUSD = calculateTokenPrice(
+    model,
+    type,
+    displayGroupRatio,
+    selectedGroup
+  )
   priceInUSD = applyRechargeRate(
     priceInUSD,
     showWithRecharge,
@@ -192,7 +199,7 @@ export function formatGroupPrice(
   }
 
   const ratio = getConfiguredGroupRatio(groupRatio, group)
-  let priceInUSD = calculateTokenPrice(model, type, ratio)
+  let priceInUSD = calculateTokenPrice(model, type, ratio, group)
 
   priceInUSD = applyRechargeRate(
     priceInUSD,

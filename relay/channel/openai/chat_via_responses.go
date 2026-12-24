@@ -52,7 +52,7 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 	}
 
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	service.IOCopyBytesGracefully(c, resp, service.FilterPublicCacheWriteUsage(info, responseBody))
 	return usage, nil
 }
 
@@ -144,7 +144,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		return nil, types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 	}
 
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	service.IOCopyBytesGracefully(c, resp, service.FilterPublicCacheWriteUsage(info, responseBody))
 	return usage, nil
 }
 
@@ -219,7 +219,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 			return false
 		}
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(geminiResponseStr)})
+		c.Render(-1, common.CustomEvent{Data: "data: " + string(service.FilterPublicCacheWriteUsage(info, geminiResponseStr))})
 		_ = helper.FlushWriter(c)
 		return true
 	}
@@ -248,7 +248,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 					streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
 					return false
 				}
-				if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{}, data); err != nil {
+				if err := helper.PublicResponseChunkData(c, info, dto.ResponsesStreamResponse{}, data); err != nil {
 					return writeFailed(err)
 				}
 				return true
@@ -259,7 +259,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if len(value.Choices) == 0 && value.Usage == nil {
 				return true
 			}
-			if err := helper.ObjectData(c, &value); err != nil {
+			if err := helper.PublicObjectData(c, info, &value); err != nil {
 				return writeFailed(err)
 			}
 			return true
@@ -267,12 +267,12 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if value == nil || (len(value.Choices) == 0 && value.Usage == nil) {
 				return true
 			}
-			if err := helper.ObjectData(c, value); err != nil {
+			if err := helper.PublicObjectData(c, info, value); err != nil {
 				return writeFailed(err)
 			}
 			return true
 		case dto.ClaudeResponse:
-			if err := helper.ClaudeData(c, value); err != nil {
+			if err := helper.PublicClaudeData(c, info, value); err != nil {
 				return writeFailed(err)
 			}
 			return true
@@ -280,7 +280,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if value == nil {
 				return true
 			}
-			if err := helper.ClaudeData(c, *value); err != nil {
+			if err := helper.PublicClaudeData(c, info, *value); err != nil {
 				return writeFailed(err)
 			}
 			return true
@@ -492,7 +492,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	}
 	if info.RelayFormat == types.RelayFormatOpenAI && info.ShouldIncludeUsage && usage != nil {
-		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createAt, info.UpstreamModelName, *usage)); err != nil {
+		if err := helper.PublicObjectData(c, info, helper.GenerateFinalUsageResponse(responseId, createAt, info.UpstreamModelName, *usage)); err != nil {
 			writeFailed(err)
 			if streamErr != nil {
 				return nil, streamErr

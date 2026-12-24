@@ -98,20 +98,7 @@ func LogDebug(ctx context.Context, msg string, args ...any) {
 }
 
 func logHelper(ctx context.Context, level string, msg string) {
-	var id any = "SYSTEM"
-	if ctx != nil {
-		if requestID := ctx.Value(common.RequestIdKey); requestID != nil {
-			id = requestID
-		}
-	}
-	now := time.Now()
-	common.LogWriterMu.RLock()
-	writer := gin.DefaultErrorWriter
-	if level == loggerINFO {
-		writer = gin.DefaultWriter
-	}
-	_, _ = fmt.Fprintf(writer, "[%s] %v | %s | %s \n", level, now.Format("2006/01/02 - 15:04:05"), id, msg)
-	common.LogWriterMu.RUnlock()
+	writeLogLine(ctx, level, msg)
 	logCount++ // we don't need accurate count, so no lock here
 	if logCount > maxLogCount && !setupLogWorking {
 		logCount = 0
@@ -120,6 +107,30 @@ func logHelper(ctx context.Context, level string, msg string) {
 			SetupLogger()
 		})
 	}
+}
+
+// LogInfoBestEffort writes an internal diagnostic without triggering log
+// rotation or changing a request outcome if the configured writer fails.
+func LogInfoBestEffort(ctx context.Context, msg string) {
+	defer func() { _ = recover() }()
+	writeLogLine(ctx, loggerINFO, msg)
+}
+
+func writeLogLine(ctx context.Context, level string, msg string) {
+	var id any = "SYSTEM"
+	if ctx != nil {
+		if requestID := ctx.Value(common.RequestIdKey); requestID != nil {
+			id = requestID
+		}
+	}
+	now := time.Now()
+	common.LogWriterMu.RLock()
+	defer common.LogWriterMu.RUnlock()
+	writer := gin.DefaultErrorWriter
+	if level == loggerINFO {
+		writer = gin.DefaultWriter
+	}
+	_, _ = fmt.Fprintf(writer, "[%s] %v | %s | %s \n", level, now.Format("2006/01/02 - 15:04:05"), id, msg)
 }
 
 func LogQuota(quota int) string {

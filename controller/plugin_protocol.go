@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -193,6 +194,9 @@ func serveTaskPluginProtocol(
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=bridge_rejected generation=%d plugin=%q reason=invalid_protocol_context", generation, pluginKey)
 		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 		return
+	}
+	if protocolRequest.Stream && protocolRequest.Protocol == "openai_responses" {
+		middleware.BeginResponsesDownstreamStream(c)
 	}
 	if definition, known := pluginruntime.HostProtocol(pinned.Protocol); known && len(definition.DefinedModes()) > 0 && pinned.Plugin != nil {
 		background := false
@@ -1090,10 +1094,11 @@ func writeTaskPluginResponseNotFound(c *gin.Context, responseID, reason string) 
 }
 
 func writeTaskPluginProtocolHeartbeat(c *gin.Context) error {
-	if _, err := c.Writer.Write([]byte(": PING\n")); err != nil {
-		return err
+	err := helper.WriteTaskResponsesFrame(c, "", "")
+	if err != nil {
+		middleware.SetResponsesDownstreamResult(c, nil, service.NewDownstreamDisconnectError())
 	}
-	return helper.FlushWriter(c)
+	return err
 }
 
 func writeTaskPluginProtocolFailure(
@@ -1243,13 +1248,8 @@ func writeTaskPluginProtocolEvent(c *gin.Context, event dto.PluginResponsesStrea
 		return err
 	}
 	helper.ExtendWriteDeadline(c)
-	if _, err = c.Writer.Write([]byte("event: " + event.Type + "\n")); err != nil {
-		return err
-	}
-	if _, err = c.Writer.Write([]byte("data: " + string(encoded) + "\n\n")); err != nil {
-		return err
-	}
-	if err = helper.FlushWriter(c); err != nil {
+	if err = helper.WriteTaskResponsesFrame(c, event.Type, string(encoded)); err != nil {
+		middleware.SetResponsesDownstreamResult(c, nil, service.NewDownstreamDisconnectError())
 		return err
 	}
 	logger.LogDebug(
@@ -1258,6 +1258,20 @@ func writeTaskPluginProtocolEvent(c *gin.Context, event dto.PluginResponsesStrea
 		event.Type,
 		event.SequenceNumber,
 	)
+	// The task machine's terminal result is independent of whether the
+	// downstream transport can confirm its final flush.
+	var terminal relaycommon.StreamStatus
+	switch event.Type {
+	case "response.completed":
+		terminal.MarkCompleted()
+	case "response.incomplete":
+		terminal.MarkIncomplete("")
+	case "response.failed":
+		terminal.MarkFailed("server_error", "server_error", http.StatusInternalServerError)
+	default:
+		return nil
+	}
+	middleware.SetResponsesDownstreamResult(c, &terminal, nil)
 	return nil
 }
 

@@ -61,7 +61,7 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 	}
 
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	service.IOCopyBytesGracefully(c, resp, service.FilterPublicCacheWriteUsage(info, responseBody))
 	return usage, nil
 }
 
@@ -107,7 +107,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if event.Type == "response.output_text.delta" && event.Payload.Delta != "" && info.FirstTextTime.IsZero() {
 			info.FirstTextTime = time.Now()
 		}
-		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, wireData); err != nil {
+		if err := helper.PublicResponseChunkData(c, info, dto.ResponsesStreamResponse{Type: eventType}, wireData); err != nil {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			return false
 		}

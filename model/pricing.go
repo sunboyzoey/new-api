@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ type Pricing struct {
 	ImageRatio             *float64                             `json:"image_ratio,omitempty"`
 	AudioRatio             *float64                             `json:"audio_ratio,omitempty"`
 	AudioCompletionRatio   *float64                             `json:"audio_completion_ratio,omitempty"`
+	CacheWriteFreeGroups   []string                             `json:"cache_write_free_groups,omitempty"`
 	EnableGroup            []string                             `json:"enable_groups"`
 	SupportedEndpointTypes []constant.EndpointType              `json:"supported_endpoint_types"`
 	BillingMode            string                               `json:"billing_mode,omitempty"`
@@ -229,6 +231,9 @@ func updatePricing() {
 	}
 
 	modelGroupsMap := make(map[string]*types.Set[string])
+	channelSettings := make(map[int]dto.ChannelSettings)
+	type modelGroup struct{ model, group string }
+	hasPaidWriteRoute := make(map[modelGroup]bool)
 
 	for _, ability := range enableAbilities {
 		groups, ok := modelGroupsMap[ability.Model]
@@ -237,6 +242,19 @@ func updatePricing() {
 			modelGroupsMap[ability.Model] = groups
 		}
 		groups.Add(ability.Group)
+		settings, parsed := channelSettings[ability.ChannelId]
+		if !parsed {
+			if ability.ChannelSetting != "" {
+				if err := common.UnmarshalJsonStr(ability.ChannelSetting, &settings); err != nil {
+					settings = dto.ChannelSettings{}
+				}
+			}
+			channelSettings[ability.ChannelId] = settings
+		}
+		billedGroups := settings.CacheWriteGroupsForModel(ability.Model)
+		if billedGroups == nil || slices.Contains(*billedGroups, ability.Group) {
+			hasPaidWriteRoute[modelGroup{ability.Model, ability.Group}] = true
+		}
 	}
 
 	//这里使用切片而不是Set，因为一个模型可能支持多个端点类型，并且第一个端点是优先使用端点
@@ -332,6 +350,13 @@ func updatePricing() {
 			EnableGroup:            groups.Items(),
 			SupportedEndpointTypes: modelSupportEndpointTypes[model],
 		}
+
+		for _, group := range pricing.EnableGroup {
+			if !hasPaidWriteRoute[modelGroup{model, group}] {
+				pricing.CacheWriteFreeGroups = append(pricing.CacheWriteFreeGroups, group)
+			}
+		}
+		slices.Sort(pricing.CacheWriteFreeGroups)
 
 		// 补充模型元数据（描述、标签、供应商、状态）
 		if meta, ok := metaMap[model]; ok {

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,6 +65,12 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	if nativeResponses && (!info.IsStream || info.ResponsesRetryManaged) {
 		common.SetContextKey(c, constant.ContextKeyResponsesChannelFailover, true)
 	}
+	if nativeResponses {
+		// Native HTTP response handling uses usage and tool declarations, not
+		// the parsed input history. Do not keep large image/history copies for
+		// the entire upstream generation and downstream streaming lifetime.
+		releaseResponsesInput(c, responsesReq)
+	}
 	if common.GetContextKeyBool(c, constant.ContextKeyResponsesPrefixRecovery) && !openaichannel.ResponsesRequestReplaySafe(info) {
 		// No bytes have been sent to this alternate. Another compatible
 		// candidate can still resume the already public stream.
@@ -120,6 +127,21 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		}
 	}()
 
+	if nativeResponses {
+		if watch := service.StartResponsesFirstEventDeadline(c, info, requestBody); watch != nil {
+			info.ResponsesFirstEventDeadline = watch
+			defer func() {
+				withinDeadline := watch.Close()
+				info.ResponsesFirstEventDeadline = nil
+				if !withinDeadline && context.Cause(watch.Context) == relaycommon.ErrFirstEventTimeout && c.Request.Context().Err() == nil && !c.GetBool("responses_content_delivered") {
+					helper.MarkResponsesUpstreamFailure(c)
+					newAPIError = types.WithOpenAIError(types.OpenAIError{Code: "first_business_event_timeout", Type: "server_error", Message: relaycommon.ErrFirstEventTimeout.Error()}, http.StatusGatewayTimeout)
+					logger.LogInfo(c, "responses_first_event deadline_expired")
+				}
+			}()
+		}
+	}
+
 	var httpResp *http.Response
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
@@ -139,6 +161,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		httpResp = resp.(*http.Response)
 
 		if httpResp.StatusCode != http.StatusOK {
+			if d := info.ResponsesFirstEventDeadline; d != nil {
+				d.Disarm()
+			}
 			var errorBody []byte
 			newAPIError, errorBody = service.RelayErrorHandlerWithBody(c.Request.Context(), httpResp, false)
 			if nativeResponses && common.GetContextKeyBool(c, constant.ContextKeyResponsesChannelFailover) {

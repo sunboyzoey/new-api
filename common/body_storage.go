@@ -82,6 +82,10 @@ func (m *memoryStorage) Close() error {
 	defer m.mu.Unlock()
 	if atomic.CompareAndSwapInt32(&m.closed, 0, 1) {
 		DecrementMemoryBuffers(m.size)
+		// Independent readers own their backing slice and remain valid.
+		// A closed storage retained by a request must not retain it as well.
+		m.data = nil
+		m.reader = nil
 	}
 	return nil
 }
@@ -325,13 +329,38 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		return storage, nil
 	}
 
-	// 使用内存读取
-	data, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	// For unknown or understated lengths, read only up to the spill
+	// threshold before deciding where to store the rest. Do not materialize
+	// the entire request in memory merely to move it to disk afterwards.
+	readLimit := maxBytes + 1
+	if IsDiskCacheEnabled() && threshold > 0 {
+		readLimit = min(readLimit, threshold)
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, readLimit))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, ErrRequestBodyTooLarge
+	}
+	if int64(len(data)) == readLimit && readLimit <= maxBytes {
+		if IsDiskCacheEnabled() && IsDiskCacheAvailable(int64(len(data))) {
+			storage, err := newDiskStorageFromReader(io.MultiReader(bytes.NewReader(data), reader), maxBytes, GetDiskCachePath())
+			if err != nil {
+				return nil, fmt.Errorf("disk storage creation failed: %w", err)
+			}
+			IncrementDiskCacheHits()
+			return storage, nil
+		}
+		// Preserve the existing memory fallback when disk caching is full.
+		// Include the prefix in the same size check; never truncate the body.
+		data, err = io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(data), reader), maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, ErrRequestBodyTooLarge
+		}
 	}
 
 	storage, err := CreateBodyStorage(data)

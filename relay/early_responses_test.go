@@ -17,6 +17,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
@@ -61,6 +62,120 @@ func earlyResponsesContext(w http.ResponseWriter, r *http.Request, upstream stri
 	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream)
 	common.SetContextKey(c, constant.ContextKeyChannelKey, "test-key")
 	return c, relaycommon.GenRelayInfoResponses(c, request)
+}
+
+func TestEarlyResponsesMetadataAndReplayPreserved(t *testing.T) {
+	earlyResponsesSettings(t)
+	raw := `{"stream":true,"input":[{"role":"user","content":"private history"}],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"conversation":"conv_1","prompt":{"id":"p1","variables":{"key":"value"}},"background":false,"service_tier":"auto","instructions":"quote: \"hello\"","max_output_tokens":42,"previous_response_id":"resp_upstream","reasoning":{"effort":"high"},"store":false,"temperature":0,"top_p":0.5,"text":{"format":{"type":"text"}},"tool_choice":"auto","parallel_tool_calls":false,"truncation":"disabled","metadata":{"nested":{"key":"value"}},"user":"u1"}`
+	body, closer, err := relaycommon.NewOutboundJSONBody([]byte(raw))
+	require.NoError(t, err)
+	defer closer.Close()
+	info := &relaycommon.RelayInfo{IsStream: true, RelayMode: relayconstant.RelayModeResponses, RelayFormat: types.RelayFormatOpenAIResponses, StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI}}
+	helper.PrepareEarlyResponses(info, body)
+	require.NotNil(t, info.EarlyResponses)
+	defer info.EarlyResponses.Stop()
+	expected := gjson.Parse(raw).Map()
+	delete(expected, "input")
+	delete(expected, "stream")
+	for key, value := range expected {
+		assert.Equal(t, value.Value(), info.EarlyResponses.Response[key], key)
+	}
+	assert.NotContains(t, info.EarlyResponses.Response, "input")
+	assert.Nil(t, info.EarlyResponses.Response["usage"])
+	replay, err := body.NewReader()
+	require.NoError(t, err)
+	defer replay.Close()
+	wire, err := io.ReadAll(replay)
+	require.NoError(t, err)
+	assert.Equal(t, raw, string(wire))
+}
+
+func TestResponsesPassthroughPreservesBodyAcrossMappedAttempts(t *testing.T) {
+	raw := `{"model":"gpt-6-astra","stream":true,"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,fixture"}]}],"reasoning":{"effort":"high"},"extra":{"keep":false}}`
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal([]byte(raw), &req))
+	originalInput := string(req.Input)
+	c, info := earlyResponsesContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw)), "https://example.invalid", &req)
+	c.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+	defer func() {
+		if value, exists := c.Get(common.KeyBodyStorage); exists {
+			require.NoError(t, value.(common.BodyStorage).Close())
+		}
+	}()
+	for _, mapped := range []string{"mapped-first", "mapped-retry"} {
+		c.Set("model_mapping", fmt.Sprintf(`{"gpt-6-astra":%q}`, mapped))
+		_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+		require.Nil(t, apiErr)
+		reader, err := body.NewReader()
+		require.NoError(t, err)
+		wire, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.NoError(t, closer.Close())
+		assert.Equal(t, raw, string(wire))
+		assert.Equal(t, "gpt-6-astra", req.Model)
+		assert.Equal(t, originalInput, string(req.Input))
+		assert.Equal(t, "high", req.Reasoning.Effort)
+		assert.Equal(t, mapped, info.UpstreamModelName)
+	}
+}
+
+func TestResponsesInputLifetimePreservesRetryPayload(t *testing.T) {
+	old := common.GetDiskCacheConfig()
+	t.Cleanup(func() { common.SetDiskCacheConfig(old) })
+	for _, disk := range []bool{false, true} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(fmt.Sprintf("disk=%v/passthrough=%v", disk, passthrough), func(t *testing.T) {
+				common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: disk, ThresholdMB: 1, MaxSizeMB: 64, Path: t.TempDir()})
+				raw := `{"model":"gpt-6-astra","stream":true,"input":[{"role":"user","content":"` + strings.Repeat("x", 1<<20) + `"}],"max_output_tokens":42,"reasoning":{"effort":"high"},"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`
+				var req dto.OpenAIResponsesRequest
+				require.NoError(t, common.Unmarshal([]byte(raw), &req))
+				originalInput := string(req.Input)
+				originalTools := string(req.Tools)
+				c, info := earlyResponsesContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw)), "https://example.invalid", &req)
+				c.Request.Header.Set("Content-Type", "application/json")
+				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: passthrough})
+				info.SetEstimatePromptTokens(137)
+				storage, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				defer storage.Close()
+				assert.Equal(t, disk, storage.IsDisk())
+				var firstWire []byte
+				for range 2 {
+					_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+					require.Nil(t, apiErr)
+					require.Equal(t, originalInput, string(req.Input))
+					releaseResponsesInput(c, &req)
+					assert.Nil(t, req.Input)
+					assert.Equal(t, originalTools, string(req.Tools))
+					assert.EqualValues(t, 42, *req.MaxOutputTokens)
+					assert.Equal(t, 137, info.GetEstimatePromptTokens())
+					reader, err := body.NewReader()
+					require.NoError(t, err)
+					wire, err := io.ReadAll(reader)
+					require.NoError(t, err)
+					require.NoError(t, reader.Close())
+					require.NoError(t, closer.Close())
+					assert.Equal(t, originalInput, gjson.GetBytes(wire, "input").Raw)
+					if passthrough {
+						assert.Equal(t, raw, string(wire))
+					}
+					if firstWire != nil {
+						assert.Equal(t, firstWire, wire)
+					}
+					firstWire = wire
+				}
+				// A lost cache must fail before dispatch, never send an input-less
+				// request or silently recompute billing for a truncated prompt.
+				require.NoError(t, storage.Close())
+				_, body, _, apiErr := PrepareResponsesRequest(c, info, &req)
+				require.NotNil(t, apiErr)
+				assert.Nil(t, body)
+				assert.Nil(t, req.Input)
+			})
+		}
+	}
 }
 
 func TestEarlyResponsesSDKLifecycle(t *testing.T) {
@@ -665,6 +780,132 @@ func TestEarlyResponsesAliasRequest(t *testing.T) {
 	}
 }
 
+func TestPrepareResponsesRequestReplaysDeliveredCalls(t *testing.T) {
+	t.Setenv("RESPONSES_TOOL_CALL_REPLAY_TOKEN_ID", "1775")
+	db := setupRelayChannelDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ResponsesToolOwner{}))
+
+	const callA = `{"type":"function_call","id":"fc_a","status":"completed","call_id":"call_a","name":"lookup","arguments":"{\"city\":\"Berlin\"}"}`
+	const callB = `{"type":"function_call","call_id":"call_b","name":"count","arguments":"{\"limit\":2}"}`
+	const outputA = `{"type":"function_call_output","call_id":"call_a","output":"sunny"}`
+	const outputB = `{"type":"function_call_output","call_id":"call_b","output":"two"}`
+	const outputs = "[" + outputA + "," + outputB + "]"
+
+	newContext := func(t *testing.T, raw, path, session string, pin bool, userID, tokenID int) (*gin.Context, *dto.OpenAIResponsesRequest) {
+		t.Helper()
+		var req dto.OpenAIResponsesRequest
+		require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Session-Id", session)
+		c, _ := earlyResponsesContext(httptest.NewRecorder(), r, "http://upstream.invalid", &req)
+		common.SetContextKey(c, constant.ContextKeyChannelId, 131)
+		common.SetContextKey(c, constant.ContextKeyUserId, userID)
+		common.SetContextKey(c, constant.ContextKeyTokenId, tokenID)
+		if pin {
+			service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: 131, Source: appdto.PinSourceToken, Rank: appdto.PinRankToken, RetryMode: appdto.PinRetrySingleAttempt})
+		}
+		service.PrepareResponsesToolOwnership(c, []byte(raw))
+		return c, &req
+	}
+
+	const session = "prepare-responses-replay-test"
+	const seed = `{"model":"gpt-6-astra","store":true,"input":"look up and count"}`
+	writer, req := newContext(t, seed, "/v1/responses", session, true, 7, 1775)
+	_, _, closer, apiErr := PrepareResponsesRequest(writer, relaycommon.GenRelayInfoResponses(writer, req), req)
+	require.Nil(t, apiErr)
+	require.NoError(t, closer.Close())
+	service.RecordDeliveredResponseTools(writer, 131, gjson.Parse(`{"status":"completed","output":[`+callA+","+callB+`]}`))
+	privateCall := strings.Replace(callA, "call_a", "call_private", 1)
+	service.RecordDeliveredResponseTools(writer, 131, gjson.Parse(`{"status":"completed","store":false,"output":[`+privateCall+`]}`))
+
+	// A confirmed flush cannot repair a failed body write.
+	failedWriter, _ := gin.CreateTestContext(toolReplayWriteFailure{disconnectedResponsesWriter{httptest.NewRecorder()}})
+	writer.Writer = failedWriter.Writer
+	writeInfo := relaycommon.GenRelayInfoResponses(writer, req)
+	writeInfo.InitChannelMeta(writer)
+	failedCall := strings.Replace(callA, "call_a", "call_undelivered", 1)
+	failedBody := `{"status":"completed","output":[` + failedCall + `]}`
+	_, apiErr = openaichannel.OaiResponsesHandler(writer, writeInfo, &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(failedBody))})
+	require.Nil(t, apiErr)
+
+	for _, tc := range []struct {
+		name, input                                               string
+		otherUser, otherToken, disabled, channelDisablesStore     bool
+		pass, replay, noPin, differentSession, otherPath, noStore bool
+		overrideStore                                             *bool
+	}{
+		{name: "converted", input: outputs, replay: true},
+		{name: "passthrough", input: outputs, pass: true, replay: true},
+		{name: "existing call", input: "[" + callA + "," + outputA + "," + outputB + "]"},
+		{name: "full history", input: "[" + callA + "," + callB + "," + outputA + "," + outputB + "]"},
+		{name: "duplicate output ids", input: "[" + outputA + "," + outputA + "]"},
+		{name: "server disabled storage", input: "[" + strings.Replace(outputA, "call_a", "call_private", 1) + "]"},
+		{name: "delivery write failed", input: "[" + strings.Replace(outputA, "call_a", "call_undelivered", 1) + "]"},
+		{name: "partial cache miss", input: "[" + outputA + "," + strings.Replace(outputB, "call_b", "unseen", 1) + "]"},
+		{name: "selected without token pin", input: outputs, noPin: true},
+		{name: "different user", input: outputs, otherUser: true},
+		{name: "different token", input: outputs, otherToken: true},
+		{name: "disabled", input: outputs, disabled: true},
+		{name: "different session", input: outputs, differentSession: true},
+		{name: "different path", input: outputs, otherPath: true},
+		{name: "channel disables store", input: outputs, channelDisablesStore: true},
+		{name: "effective store disabled", input: outputs, overrideStore: common.GetPointer(false)},
+		{name: "original store disabled", input: outputs, noStore: true, overrideStore: common.GetPointer(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userID, tokenID := 7, 1775
+			if tc.otherUser {
+				userID++
+			}
+			if tc.otherToken {
+				tokenID++
+			}
+			if tc.disabled {
+				t.Setenv("RESPONSES_TOOL_CALL_REPLAY_TOKEN_ID", "")
+			}
+			path, scope := "/v1/responses", session
+			if tc.otherPath {
+				path = "/v1/responses/compact"
+			}
+			if tc.differentSession {
+				scope += "-another"
+			}
+			raw := fmt.Sprintf(`{"model":"gpt-6-astra","store":%t,"input":%s,"passthrough_fixture":"keep"}`, !tc.noStore, tc.input)
+			c, req := newContext(t, raw, path, scope, !tc.noPin, userID, tokenID)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.pass})
+			if tc.channelDisablesStore {
+				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{DisableStore: true})
+			}
+			if tc.overrideStore != nil {
+				common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"store": *tc.overrideStore})
+			}
+			_, body, closer, apiErr := PrepareResponsesRequest(c, relaycommon.GenRelayInfoResponses(c, req), req)
+			require.Nil(t, apiErr)
+			defer closer.Close()
+			wire, err := io.ReadAll(body)
+			require.NoError(t, err)
+			if tc.pass {
+				assert.Equal(t, "keep", gjson.GetBytes(wire, "passthrough_fixture").String())
+			}
+			if tc.overrideStore != nil {
+				assert.Equal(t, *tc.overrideStore, gjson.GetBytes(wire, "store").Bool())
+			}
+			assert.JSONEq(t, tc.input, string(req.Input), "leave the original request reusable for retry")
+			input := gjson.GetBytes(wire, "input")
+			if !tc.replay {
+				require.JSONEq(t, tc.input, input.Raw)
+				return
+			}
+			require.JSONEq(t, "["+callA+","+callB+","+outputA+","+outputB+"]", input.Raw)
+		})
+	}
+}
+
+type toolReplayWriteFailure struct{ disconnectedResponsesWriter }
+
+func (toolReplayWriteFailure) FlushError() error { return nil }
+
 func TestEarlyResponsesStreamFailures(t *testing.T) {
 	earlyResponsesSettings(t)
 	for _, tc := range []struct {
@@ -1248,6 +1489,99 @@ func TestEarlyChatClientCancellation(t *testing.T) {
 	}
 }
 
+func TestResponsesFirstEventDeadline(t *testing.T) {
+	earlyResponsesSettings(t)
+	for _, tc := range []struct {
+		name, frame        string
+		expired, available bool
+	}{
+		{"lifecycle never progresses", `{"type":"response.in_progress","response":{"status":"in_progress","output":[]}}`, true, true},
+		{"extended lifecycle", `{"type":"response.in_progress","response":{"status":"in_progress","output":[],"future_action":"active"}}`, false, true},
+		{"empty message shell", `{"type":"response.output_item.added","item":{"type":"message","content":[]}}`, true, true},
+		{"empty reasoning shell", `{"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}`, true, true},
+		{"encrypted reasoning is substantive", `{"type":"response.output_item.added","item":{"type":"reasoning","encrypted_content":"opaque"}}`, false, true},
+		{"extended message shell", `{"type":"response.output_item.added","item":{"type":"message","content":[],"future_action":true}}`, false, true},
+		{"alternate no longer available", `{"type":"response.in_progress","response":{"status":"in_progress","output":[]}}`, false, false},
+		{"text arrives first", `{"type":"response.output_text.delta","delta":"hello"}`, false, true},
+		{"tool proposal arrives first", `{"type":"response.output_item.added","item":{"type":"function_call","call_id":"a","name":"run","arguments":"{}"}}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				c, info := earlyResponsesContext(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", nil), "", &dto.OpenAIResponsesRequest{Model: "gpt-6-astra", Stream: common.GetPointer(true)})
+				info.InitChannelMeta(c)
+				info.ResponsesRetryManaged = true
+				common.SetContextKey(c, constant.ContextKeyResponsesChannelFailover, true)
+				d := relaycommon.NewResponsesFirstEventDeadline(ctx, time.Second, func() bool { return tc.available })
+				defer d.Close()
+				info.ResponsesFirstEventDeadline = d
+				reader, writer := io.Pipe()
+				stop := context.AfterFunc(d.Context, func() { _ = writer.CloseWithError(d.Context.Err()) })
+				defer stop()
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					_, _ = openaichannel.OaiResponsesStreamHandler(c, info, &http.Response{StatusCode: 200, Body: reader, Header: http.Header{}})
+				}()
+				_, err := io.WriteString(writer, "data: "+tc.frame+"\n\n")
+				require.NoError(t, err)
+				synctest.Wait()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				assert.Equal(t, tc.expired, errors.Is(context.Cause(d.Context), relaycommon.ErrFirstEventTimeout))
+				assert.NoError(t, ctx.Err())
+				_ = writer.Close()
+				<-finished
+			})
+		})
+	}
+}
+
+func TestResponsesProgressDeadlineAfterPublishedText(t *testing.T) {
+	earlyResponsesSettings(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		w := httptest.NewRecorder()
+		c, info := earlyResponsesContext(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", nil), "", &dto.OpenAIResponsesRequest{Model: "model", Stream: common.GetPointer(true)})
+		info.InitChannelMeta(c)
+		info.ResponsesRetryManaged = true
+		common.SetContextKey(c, constant.ContextKeyResponsesChannelFailover, true)
+		d := relaycommon.NewResponsesFirstEventDeadline(ctx, time.Second, func() bool { return true })
+		d.ProgressIdleLimit = 5 * time.Second
+		defer d.Close()
+		info.ResponsesFirstEventDeadline = d
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		stop := context.AfterFunc(d.Context, func() { _ = writer.CloseWithError(context.Cause(d.Context)) })
+		defer stop()
+		result := make(chan *types.NewAPIError, 1)
+		go func() {
+			_, err := openaichannel.OaiResponsesStreamHandler(c, info, &http.Response{StatusCode: 200, Body: reader, Header: http.Header{}})
+			result <- err
+		}()
+		for _, frame := range []string{
+			`{"type":"response.output_text.delta","delta":"one"}`,
+			`{"type":"response.output_text.delta","delta":"two"}`,
+			`{"type":"response.heartbeat"}`,
+		} {
+			_, err := io.WriteString(writer, "data: "+frame+"\n\n")
+			require.NoError(t, err)
+			synctest.Wait()
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.NoError(t, context.Cause(d.Context))
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		err := <-result
+		require.NotNil(t, err)
+		assert.Equal(t, "stream_progress_timeout", err.ToOpenAIError().Code)
+		assert.True(t, types.IsSkipRetryError(err))
+		assert.Contains(t, w.Body.String(), `"delta":"two"`)
+		assert.NoError(t, ctx.Err())
+	})
+}
+
 func TestManagedResponsesRetryBoundary(t *testing.T) {
 	earlyResponsesSettings(t)
 	// Exercise heartbeat-enabled production settings without timing sleeps.
@@ -1258,6 +1592,7 @@ func TestManagedResponsesRetryBoundary(t *testing.T) {
 	lifecycle := "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_discarded\",\"status\":\"in_progress\",\"output\":[]}}\n\n"
 	textDelta := "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"delta\":\"partial\"}\n\n"
 	tool := "data: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"run\",\"arguments\":\"\"}}\n\n"
+	queued := `data: {"type":"response.queued","sequence_number":1,"response":{"id":"resp_discarded","object":"response","status":"queued","output":[],"usage":null}}` + "\n\n"
 	emptyMessage := "data: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"item\":{\"type\":\"message\",\"content\":[]}}\n\n"
 	reasoning := "data: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"id\":\"rs_discarded\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"opaque_discarded\"}}\n\n"
 	reasoningDone := strings.Replace(reasoning, "response.output_item.added", "response.output_item.done", 1)
@@ -1273,12 +1608,21 @@ func TestManagedResponsesRetryBoundary(t *testing.T) {
 	readFailure := "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"upstream_stream_read_error\",\"type\":\"invalid_request_error\",\"message\":\"Upstream response stream was interrupted\",\"param\":\"input\",\"provider_detail\":{\"reason\":\"reset\"}}}}\n\n"
 	for _, ack := range []bool{false, true} {
 		for _, tc := range []struct {
-			name, wire, code                string
-			status                          int
-			retry, output, readError, usage bool
-			metadataOnly                    bool
+			name, wire, code                    string
+			status                              int
+			retry, output, readError, usage     bool
+			metadataOnly, hosted, bound, native bool
 		}{
 			{name: "EOF", wire: lifecycle, code: "server_error", status: 502, retry: true},
+			{name: "empty queued then failure", wire: lifecycle + queued + protocolFailure, code: "basispoints_protocol_error", status: 502, retry: true},
+			{name: "queued with output", wire: strings.Replace(queued, `"output":[]`, `"output":[{"type":"function_call","name":"run","call_id":"call_q","arguments":"{}"}]`, 1) + protocolFailure, code: "basispoints_protocol_error", status: 502, output: true},
+			{name: "queued with unknown work", wire: strings.Replace(queued, `"usage":null`, `"provider_action":{"id":"action_1"}`, 1) + protocolFailure, code: "basispoints_protocol_error", status: 502, output: true},
+			{name: "empty queued native failover", native: true, wire: lifecycle + queued + protocolFailure, code: "basispoints_protocol_error", status: 502, retry: true},
+			{name: "empty queued with hosted tool", hosted: true, native: true, wire: lifecycle + queued + protocolFailure, code: "basispoints_protocol_error", status: 502},
+			{name: "empty queued with bound history", bound: true, wire: lifecycle + queued + protocolFailure, code: "basispoints_protocol_error", status: 502},
+			{name: "queued with background job", native: true, wire: strings.Replace(queued, `"usage":null`, `"background":true`, 1) + protocolFailure, code: "basispoints_protocol_error", status: 502, output: true},
+			{name: "queued beyond prelude buffer", wire: strings.Replace(queued, `"output":[]`, `"output":[],"model":"`+strings.Repeat("x", 65<<10)+`"`, 1) + protocolFailure, code: "basispoints_protocol_error", status: 502, output: true, metadataOnly: true},
+			{name: "queued followed by audio done", wire: queued + "data: {\"type\":\"response.audio.done\"}\n\n" + protocolFailure, code: "basispoints_protocol_error", status: 502, output: true},
 			{name: "empty message EOF", wire: lifecycle + emptyMessage, code: "server_error", status: 502, retry: true},
 			{name: "encrypted reasoning EOF", wire: lifecycle + reasoning, code: "server_error", status: 502, retry: true},
 			{name: "encrypted reasoning protocol failure", wire: lifecycle + reasoning + reasoningDone + protocolFailure, code: "basispoints_protocol_error", status: 502, retry: true},
@@ -1335,6 +1679,15 @@ func TestManagedResponsesRetryBoundary(t *testing.T) {
 				info.InitChannelMeta(c)
 				info.ResponsesRetryManaged = true
 				c.Set("responses_retry_managed", true)
+				if tc.hosted {
+					info.ResponsesExternalTool = true
+				}
+				if tc.bound {
+					common.SetContextKey(c, constant.ContextKeyResponsesBoundHistory, true)
+				}
+				if tc.native {
+					common.SetContextKey(c, constant.ContextKeyResponsesChannelFailover, true)
+				}
 				info.SetEstimatePromptTokens(11)
 				raw, err := common.Marshal(req)
 				require.NoError(t, err)
@@ -1513,6 +1866,35 @@ func TestManagedResponsesHTTPFailure(t *testing.T) {
 				info.EarlyResponses.Stop()
 			})
 		}
+	}
+}
+
+func TestThrottledResponsesAfterAck(t *testing.T) {
+	earlyResponsesSettings(t)
+	for _, tc := range []struct {
+		name      string
+		delivered bool
+		prior     string
+		expected  string
+	}{
+		{"before content", false, "", "12"},
+		{"preserve upstream", false, `{"response":{"error":{"retry_after_seconds":30}}}`, "30"},
+		{"after content", true, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			req := &dto.OpenAIResponsesRequest{Model: "gpt-6-astra", Stream: common.GetPointer(true)}
+			c, info := earlyResponsesContext(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "http://upstream.invalid", req)
+			info.EarlyResponses = &relaycommon.EarlyResponsesState{SentAt: time.Now(), Response: map[string]any{}}
+			info.EarlyResponses.FailureEvent = tc.prior
+			c.Set("responses_content_delivered", tc.delivered)
+			failure := types.WithOpenAIError(types.OpenAIError{Code: "rate_limit_exceeded", Message: "try later"}, 429)
+			failure.RetryAfter = "12"
+			require.NoError(t, helper.FailEarlyResponses(c, info, failure))
+			_, payload, found := strings.Cut(recorder.Body.String(), "data: ")
+			require.True(t, found)
+			require.Equal(t, tc.expected, gjson.Get(strings.TrimSpace(payload), "response.error.retry_after_seconds").String())
+		})
 	}
 }
 

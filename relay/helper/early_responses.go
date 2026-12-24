@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -121,7 +123,10 @@ func PrepareEarlyResponses(info *relaycommon.RelayInfo, body common.ReplayableBo
 	}
 	for _, key := range []string{"tools", "conversation", "prompt", "background", "service_tier", "instructions", "max_output_tokens", "previous_response_id", "reasoning", "store", "temperature", "top_p", "text", "tool_choice", "parallel_tool_calls", "truncation", "metadata", "user"} {
 		if value := req.Get(key); value.Exists() {
-			response[key] = value.Value()
+			// Value can return substrings (including nested object keys) of
+			// req.Raw. Own just this field so a small acknowledgment does not
+			// keep the entire image/history payload alive during the stream.
+			response[key] = gjson.Parse(strings.Clone(value.Raw)).Value()
 		}
 	}
 	if info.ResponsePreviousAlias != "" {
@@ -158,7 +163,7 @@ func SendEarlyResponsesAck(c *gin.Context, info *relaycommon.RelayInfo) error {
 	info.EarlyAckReason = "sent"
 	state.Sequence = 1
 	c.Set("responses_early_ack_committed", true)
-	if err := ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, string(data)); err != nil {
+	if err := PublicResponseChunkData(c, info, dto.ResponsesStreamResponse{Type: eventType}, string(data)); err != nil {
 		return service.NewDownstreamDisconnectError()
 	}
 	return nil
@@ -191,7 +196,7 @@ func SendBufferedResponsesProgress(c *gin.Context, info *relaycommon.RelayInfo) 
 	if err != nil {
 		return err
 	}
-	if err := ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "response.in_progress"}, string(raw)); err != nil {
+	if err := PublicResponseChunkData(c, info, dto.ResponsesStreamResponse{Type: "response.in_progress"}, string(raw)); err != nil {
 		return err
 	}
 	state.Sequence++
@@ -346,6 +351,15 @@ func FailEarlyResponses(c *gin.Context, info *relaycommon.RelayInfo, apiErr *typ
 	if _, exists := errorFields["param"]; !exists && wire.Param != "" {
 		errorFields["param"] = wire.Param
 	}
+	// Once the HTTP acknowledgment is public, a retry hint can travel only
+	// in the final event. Preserve any more specific provider extension.
+	if _, exists := errorFields["retry_after_seconds"]; !exists && !c.GetBool("responses_content_delivered") && apiErr.RetryAfter != "" && (apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode == http.StatusServiceUnavailable) {
+		if seconds, err := strconv.ParseUint(apiErr.RetryAfter, 10, 63); err == nil {
+			errorFields["retry_after_seconds"] = seconds
+		} else if deadline, err := http.ParseTime(apiErr.RetryAfter); err == nil {
+			errorFields["retry_after_seconds"] = max(int64(0), deadline.Unix()-time.Now().Unix())
+		}
+	}
 	response["error"] = errorFields
 	delete(envelope, "error")
 	delete(envelope, "code")
@@ -359,7 +373,7 @@ func FailEarlyResponses(c *gin.Context, info *relaycommon.RelayInfo, apiErr *typ
 		return err
 	}
 	ExtendWriteDeadline(c)
-	err = ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "response.failed"}, string(data))
+	err = PublicResponseChunkData(c, info, dto.ResponsesStreamResponse{Type: "response.failed"}, string(data))
 	if err != nil {
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 	}
@@ -392,6 +406,7 @@ func FailChatStream(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	}
 	if !c.Writer.Written() {
 		c.Header("Content-Type", "application/json")
+		apiErr.WriteRetryAfter(c.Writer.Header())
 		c.JSON(apiErr.StatusCode, payload)
 		return nil
 	}

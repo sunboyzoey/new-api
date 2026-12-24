@@ -81,6 +81,8 @@ type DynamicPricingBreakdownProps = {
    * call they are inspecting. Defaults to false (show all configured prices).
    */
   hideCacheColumns?: boolean
+  /** The inspected request's channel policy waived cache write charges. */
+  hideCacheWriteColumns?: boolean
   /**
    * Dense rendering for the usage-log details dialog: drops the colored
    * icon header and uses the dialog's small text sizes. Defaults to false.
@@ -286,6 +288,7 @@ export function DynamicPricingBreakdown({
   matchedFixedPrice,
   requestRules,
   hideCacheColumns = false,
+  hideCacheWriteColumns = false,
   compact = false,
   usageSchema,
   taskPriceOptions,
@@ -409,6 +412,9 @@ export function DynamicPricingBreakdown({
     const fields: BreakdownPriceField[] = BILLING_PRICING_VARS.filter(
       (variable) => {
         if (hideCacheColumns && variable.group === 'cache') return false
+        if (hideCacheWriteColumns && variable.cacheWrite) {
+          return false
+        }
         return tiers.some(
           (tier) =>
             !isTaskBreakdownTier(tier) &&

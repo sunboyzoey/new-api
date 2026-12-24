@@ -32,6 +32,7 @@ import {
   channelFormSchema,
   transformChannelToFormDefaults,
   transformFormDataToCreatePayload,
+  transformFormDataToUpdatePayload,
 } from '../channel-form'
 import {
   getChannelPluginExtensions,
@@ -53,6 +54,68 @@ function newAPIForm(baseUrl: string) {
 }
 
 describe('New API channel', () => {
+  test.each([{ groups: undefined }, { groups: [] }, { groups: ['premium'] }])(
+    'round-trips cache write billing groups $groups when creating and reloading a channel',
+    ({ groups }) => {
+      const values = {
+        ...newAPIForm('https://gateway.example'),
+        cache_write_billing_groups: groups,
+      }
+      const { channel } = transformFormDataToCreatePayload(values)
+      const settings = JSON.parse(channel.setting ?? '{}')
+      expect(settings.cache_write_billing_groups).toEqual(groups)
+      const saved = channelSchema.parse({
+        setting: channel.setting,
+        type: channel.type,
+        name: channel.name,
+        status: channel.status,
+        key: '',
+        id: 42,
+        created_time: 1,
+        test_time: 0,
+        response_time: 0,
+        balance_updated_time: 0,
+      })
+      expect(
+        transformChannelToFormDefaults(saved).cache_write_billing_groups
+      ).toEqual(groups ?? null)
+    }
+  )
+
+  test.each([
+    { models: undefined },
+    { models: null },
+    { models: [] },
+    { models: ['gpt-6.2-sol'] },
+  ])(
+    'preserves the cache-write model scope %j when editing a channel name',
+    ({ models }) => {
+      const saved = channelSchema.parse({
+        id: 131,
+        name: 'Gateway',
+        type: 1,
+        status: 1,
+        setting: JSON.stringify({
+          cache_write_billing_groups: ['paid'],
+          cache_write_billing_models: models,
+        }),
+        key: '',
+        created_time: 1,
+        test_time: 0,
+        response_time: 0,
+        balance_updated_time: 0,
+      })
+      const values = transformChannelToFormDefaults(saved)
+      const update = transformFormDataToUpdatePayload(
+        { ...values, name: 'Changed' },
+        saved.id
+      )
+      const settings = JSON.parse(update.setting ?? '{}')
+      expect(settings.cache_write_billing_groups).toEqual(['paid'])
+      expect(settings.cache_write_billing_models).toEqual(models ?? undefined)
+    }
+  )
+
   test('registers selection, ordering, model discovery, and icon metadata', () => {
     const option = CHANNEL_TYPE_OPTIONS.find(
       (item) => item.value === CHANNEL_TYPE_NEW_API

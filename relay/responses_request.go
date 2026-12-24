@@ -27,8 +27,35 @@ import (
 // passthrough bodies remain owned by the incoming request's BodyStorage.
 // The returned adaptor retains route/conversion state for DoRequest/DoResponse.
 func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.OpenAIResponsesRequest) (relaychannel.Adaptor, common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	if c.GetBool("responses_input_released") {
+		// Restore only the released input for a subsequent attempt. Keep model,
+		// reasoning and all pricing metadata exactly as the previous path left
+		// them; billing preparation must not be repeated on channel retries.
+		storage, err := common.GetBodyStorage(c)
+		if err != nil {
+			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+		}
+		reader, err := storage.NewReader()
+		if err != nil {
+			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+		}
+		var restored struct {
+			Input common.RawMessage `json:"input"`
+		}
+		err = common.DecodeJson(reader, &restored)
+		_ = reader.Close()
+		if err == nil && restored.Input == nil {
+			err = fmt.Errorf("cached Responses request is missing input")
+		}
+		if err != nil {
+			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+		}
+		req.Input = restored.Input
+		c.Set("responses_input_released", false)
+	}
 	info.InitChannelMeta(c)
 	info.ResponsesExternalTool = false
+	service.SetResponsesToolStore(c, service.ResponsesStorePermitted(gjson.ParseBytes(req.Store)))
 	if info.RelayMode == relayconstant.RelayModeResponsesCompact &&
 		!common.SupportsResponsesCompact(info.ChannelType, info.ApiType) {
 		return nil, nil, nil, types.NewErrorWithStatusCode(
@@ -39,9 +66,19 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		)
 	}
 
-	request, err := common.DeepCopy(req)
-	if err != nil {
-		return nil, nil, nil, types.NewError(fmt.Errorf("failed to copy responses request: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	passthrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled
+	var request *dto.OpenAIResponsesRequest
+	if passthrough {
+		// This path only changes top-level model/previous-ID strings. The
+		// payload is replayed from BodyStorage; no converter mutates its JSON.
+		copy := *req
+		request = &copy
+	} else {
+		var err error
+		request, err = common.DeepCopy(req)
+		if err != nil {
+			return nil, nil, nil, types.NewError(fmt.Errorf("failed to copy responses request: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		}
 	}
 	if request.PreviousResponseID != "" || gjson.ParseBytes(request.Conversation).Type != gjson.Null {
 		common.SetContextKey(c, constant.ContextKeyResponsesBoundHistory, true)
@@ -67,19 +104,26 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return nil, nil, nil, types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	if passthrough {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 		}
-		if info.ResponsePreviousAlias != "" {
+		if info.ResponsePreviousAlias != "" || service.HasResponsesToolReplayInput(c, info.ChannelId) {
 			raw, err := storage.Bytes()
 			if err != nil {
 				return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 			}
-			raw, err = sjson.SetBytes(raw, "previous_response_id", resolvedPrevious)
-			if err != nil {
-				return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+			if info.ResponsePreviousAlias != "" {
+				raw, err = sjson.SetBytes(raw, "previous_response_id", resolvedPrevious)
+				if err != nil {
+					return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+				}
+			} else if restored, ok := service.RestoreResponsesToolCalls(c, info.ChannelId, raw); ok {
+				raw = restored
+			} else {
+				body := common.NewReplayableBodyReader(storage)
+				return adaptor, body, io.NopCloser(body), nil
 			}
 			body, closer, err := relaycommon.NewOutboundJSONBody(raw)
 			if err != nil {
@@ -111,6 +155,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		}
 	}
 
+	service.SetResponsesToolStore(c, service.ResponsesStorePermitted(gjson.GetBytes(jsonData, "store")))
 	info.ResponsesExternalTool = !openaichannel.ResponsesToolsReplaySafe(gjson.GetBytes(jsonData, "tools"))
 
 	// Param overrides must not forward a gateway alias to an upstream.
@@ -135,9 +180,27 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		}
 	}
 	logger.LogDebug(c, "requestBody: %s", jsonData)
+	jsonData, _ = service.RestoreResponsesToolCalls(c, info.ChannelId, jsonData)
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	return adaptor, body, closer, nil
+}
+
+// releaseResponsesInput drops the parsed history only after an independent
+// outbound body has been prepared. Original bytes remain replayable in the
+// incoming storage; a later attempt restores input before conversion. Tools,
+// token estimates, pricing snapshots and other metadata remain available.
+func releaseResponsesInput(c *gin.Context, req *dto.OpenAIResponsesRequest) {
+	if len(req.Input) < 1<<20 {
+		return
+	}
+	value, exists := c.Get(common.KeyBodyStorage)
+	storage, ok := value.(common.BodyStorage)
+	if !exists || !ok || storage == nil {
+		return
+	}
+	req.Input = nil
+	c.Set("responses_input_released", true)
 }

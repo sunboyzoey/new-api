@@ -158,3 +158,34 @@ func withDebugEnabled(t *testing.T, enabled bool) {
 		common.DebugEnabled = oldDebug
 	})
 }
+
+func TestRetryAfterOnFinalRelayError(t *testing.T) {
+	for _, tc := range []struct {
+		status             int
+		code, header, want string
+		final              int
+	}{
+		{429, "rate_limit_exceeded", "30", "30", 429},
+		{503, "service_unavailable", "Tue, 01 Dec 2026 12:00:00 GMT", "Tue, 01 Dec 2026 12:00:00 GMT", 503},
+		{503, "auth_unavailable", "5", "5", 503},
+		{503, "auth_unavailable", "", "", 503},
+		{503, "service_unavailable", "invalid", "", 503},
+		{401, "auth_unavailable", "9", "", 401},
+		{503, "upstream_error", "1", "1", 503},
+		{429, "rate_limit_exceeded", "-1", "", 429},
+		{502, "upstream_error", "30", "", 502},
+	} {
+		t.Run(tc.code+tc.header, func(t *testing.T) {
+			resp := &http.Response{StatusCode: tc.status, Header: http.Header{"Retry-After": {tc.header}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":{"code":"%s","type":"server_error","message":"try again"}}`, tc.code)))}
+			failure := NormalizeResponsesRetryError(RelayErrorHandler(context.Background(), resp, false))
+			require.Equal(t, tc.final, failure.StatusCode)
+			headers := make(http.Header)
+			failure.WriteRetryAfter(headers)
+			require.Equal(t, tc.want, headers.Get("Retry-After"))
+			failure.StatusCode = http.StatusBadRequest
+			headers = make(http.Header)
+			failure.WriteRetryAfter(headers)
+			require.Empty(t, headers)
+		})
+	}
+}

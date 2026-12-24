@@ -78,6 +78,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		ws                 *websocket.Conn
 	)
 
+	if relayFormat == types.RelayFormatOpenAIResponses && c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/responses" {
+		// Record the final app result after the deferred error emitters finish.
+		defer func() {
+			var stream *relaycommon.StreamStatus
+			if relayInfo != nil {
+				stream = relayInfo.StreamStatus
+			}
+			middleware.SetResponsesDownstreamResult(c, stream, newAPIError)
+		}()
+	}
+
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
@@ -102,6 +113,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			if c.GetBool("responses_stream_error_sent") || c.GetBool("chat_stream_error_sent") || c.GetBool("responses_early_ack_committed") || (c.GetBool("responses_retry_managed") && c.Writer.Written()) {
 				return
+			}
+			if !c.Writer.Written() {
+				newAPIError.WriteRetryAfter(c.Writer.Header())
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
@@ -129,6 +143,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
 		}
 		return
+	}
+
+	if relayFormat == types.RelayFormatOpenAIResponses && request.IsStream(c.Request) {
+		middleware.BeginResponsesDownstreamStream(c)
 	}
 
 	relayInfo, err = relaycommon.GenRelayInfo(c, relayFormat, request, ws)

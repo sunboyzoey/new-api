@@ -42,7 +42,8 @@ import { useHtmlTrial } from './use-html-trial'
 const homepageResultLimit = 20
 
 export function PelicanResults() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const query = useQuery({
     queryKey: ['pelican-groups'],
     queryFn: ({ signal }) => getPelicanGroups(signal),
@@ -79,6 +80,7 @@ export function PelicanResults() {
     target: row.target_id,
     group: row.group,
     timestamp: row.started_at,
+    hasDrawing: row.status === 'pending_review' && !!(row.html || row.svg),
     card: <PelicanResultCard key={row.id} result={row} />,
   }))
   if (trial && trialGroup) {
@@ -89,16 +91,24 @@ export function PelicanResults() {
       target: trialGroup.id,
       group: trialGroup.group,
       timestamp: trial.finished_at,
+      hasDrawing: true,
       card: <HtmlTrial key='trial' group={trialGroup} />,
     })
   }
   const cardsByGroup = new Map<string, ReactNode[]>()
+  const previewsByGroup = new Map<string, ReactNode>()
   const groupNames = new Map(groups.map((group) => [group.id, group.group]))
-  for (const { target, group, card } of recent.slice(0, homepageResultLimit)) {
+  for (const { target, group, card, hasDrawing } of recent.slice(
+    0,
+    homepageResultLimit
+  )) {
     if (groupNames.get(target) !== group) continue
     const cards = cardsByGroup.get(target) ?? []
     cards.push(card)
     cardsByGroup.set(target, cards)
+    if (hasDrawing && !previewsByGroup.has(target)) {
+      previewsByGroup.set(target, card)
+    }
   }
   let fallback = (
     <EmptyState className='min-h-0 py-4' title={t('No recent test results')} />
@@ -146,18 +156,54 @@ export function PelicanResults() {
           bordered
         />
       ) : (
-        <div className='grid grid-cols-[repeat(auto-fit,minmax(min(100%,30rem),1fr))] items-start gap-5'>
-          {groups.map((group) => (
-            <GroupOverview key={group.id} group={group}>
-              {cardsByGroup.has(group.id) ? (
-                <PelicanResultGrid>
-                  {cardsByGroup.get(group.id)}
-                </PelicanResultGrid>
-              ) : (
-                fallback
-              )}
-            </GroupOverview>
-          ))}
+        <div className='grid grid-cols-[repeat(auto-fit,minmax(min(100%,22rem),1fr))] items-start gap-5'>
+          {groups.map((group) => {
+            const samples = history.data?.historical_items?.[group.id]
+            const cards = samples
+              ? samples.map((row) => (
+                  <PelicanResultCard key={row.id} result={row} />
+                ))
+              : cardsByGroup.get(group.id)
+            const presentation = group.presentation
+            const samplePreview = samples?.findIndex(
+              (row) =>
+                row.status === 'pending_review' && !!(row.html || row.svg)
+            )
+            const preview = samples
+              ? cards?.[samplePreview ?? -1]
+              : previewsByGroup.get(group.id)
+            return (
+              <GroupOverview
+                key={group.id}
+                group={group}
+                collapsedPreview={preview ?? cards?.[0] ?? fallback}
+              >
+                {cards?.length ? (
+                  <>
+                    {presentation?.drawing_mode === 'history' && (
+                      <div className='text-muted-foreground mb-3 space-y-1 text-xs'>
+                        <p>
+                          {t('Historical samples from {{group}}', {
+                            group: presentation.source_group,
+                          })}
+                        </p>
+                        <p>
+                          {t('Display updated: {{time}}', {
+                            time: new Date(
+                              presentation.updated_at
+                            ).toLocaleString(locale),
+                          })}
+                        </p>
+                      </div>
+                    )}
+                    <PelicanResultGrid>{cards}</PelicanResultGrid>
+                  </>
+                ) : (
+                  fallback
+                )}
+              </GroupOverview>
+            )
+          })}
         </div>
       )}
     </div>
@@ -167,11 +213,15 @@ export function PelicanResults() {
 function GroupOverview({
   group,
   children,
+  collapsedPreview,
 }: {
   group: GroupSummary
   children: ReactNode
+  collapsedPreview: ReactNode
 }) {
   const { t, i18n } = useTranslation()
+  const presentation = group.presentation
+  const simulated = presentation?.simulated
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const percent = new Intl.NumberFormat(locale, {
     style: 'percent',
@@ -180,14 +230,20 @@ function GroupOverview({
   const isProbe = group.cache_source === 'probe'
   const available = group.cache_source !== 'unavailable'
   const errorLabel = isProbe ? t('Test failure rate') : t('Request error rate')
+  const cacheRate = available ? group.cache.cache_hit_rate : null
+  const errorRate = available ? group.error_rate : null
   const metrics = [
-    { label: t('Cache hit rate'), value: group.cache.cache_hit_rate },
+    {
+      label: t('Cache hit rate'),
+      value: simulated ? presentation.cache_hit_rate : cacheRate,
+    },
     {
       label: errorLabel,
-      value: group.error_rate,
-      title: isProbe
-        ? undefined
-        : t('Each logged request attempt counts, including retries.'),
+      value: simulated ? presentation.error_rate : errorRate,
+      title:
+        isProbe || simulated
+          ? undefined
+          : t('Each logged request attempt counts, including retries.'),
     },
   ]
   return (
@@ -209,13 +265,33 @@ function GroupOverview({
           </div>
           {!group.enabled && (
             <StatusBadge
-              label={t('Scheduled tests are paused')}
+              label={
+                presentation?.drawing_mode === 'history'
+                  ? t('Historical samples from {{group}}', {
+                      group: presentation.source_group,
+                    })
+                  : t('Scheduled tests are paused')
+              }
               variant='neutral'
               copyable={false}
             />
           )}
         </div>
         <div className='space-y-4 px-4 py-5 sm:px-6'>
+          {simulated && (
+            <div className='space-y-1'>
+              <StatusBadge
+                label={t('Simulated indicators')}
+                variant='neutral'
+                copyable={false}
+              />
+              <p className='text-muted-foreground text-xs'>
+                {t(
+                  'Status history uses observed traffic. Test timestamps are preserved.'
+                )}
+              </p>
+            </div>
+          )}
           <dl className='bg-muted/40 grid grid-cols-2 divide-x rounded-lg border py-3'>
             {metrics.map(({ label, value, title }) => (
               <div key={label} className='min-w-0 px-3 sm:px-4'>
@@ -223,9 +299,7 @@ function GroupOverview({
                   {label}
                 </dt>
                 <dd className='mt-1 text-2xl leading-tight font-semibold tracking-tight wrap-anywhere tabular-nums'>
-                  {available && value != null
-                    ? percent.format(value / 100)
-                    : t('Unknown')}
+                  {value != null ? percent.format(value / 100) : t('Unknown')}
                 </dd>
               </div>
             ))}
@@ -242,7 +316,7 @@ function GroupOverview({
             <p className='text-warning text-xs'>{t('Statistics truncated')}</p>
           )}
         </div>
-        <GroupTestDisclosure group={group} defaultExpanded>
+        <GroupTestDisclosure group={group} collapsedPreview={collapsedPreview}>
           {children}
         </GroupTestDisclosure>
       </Card>

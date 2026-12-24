@@ -52,6 +52,7 @@ export type DynamicPriceOptions = {
   priceRate?: number
   usdExchangeRate?: number
   groupRatioMultiplier?: number
+  freeCacheWrites?: boolean
   usageSchema?: BillingUsageSchema
   now?: Date
 }
@@ -180,11 +181,15 @@ export function getTaskPricingUnit(
   return primaryField?.[1].unit ?? null
 }
 
-export function getDynamicDisplayGroupRatio(
+export function getDynamicGroupPriceOptions(
   model: PricingModel,
   selectedGroup?: string
-): number {
-  return getDisplayGroupRatio(model, selectedGroup)
+) {
+  return {
+    groupRatioMultiplier: getDisplayGroupRatio(model, selectedGroup),
+    freeCacheWrites:
+      model.cache_write_free_groups?.includes(selectedGroup ?? '') ?? false,
+  }
 }
 
 function applyRechargeRate(
@@ -340,8 +345,10 @@ export function getDynamicPriceEntries(
 
   return BILLING_PRICING_VARS.flatMap((variable) => {
     if (!variable.field) return []
-    const value = Number((tier as ParsedTier)[variable.field])
-    if (!Number.isFinite(value) || value < 0) return []
+    const modelPrice = Number((tier as ParsedTier)[variable.field])
+    if (!Number.isFinite(modelPrice) || modelPrice < 0) return []
+    const value =
+      variable.cacheWrite && options.freeCacheWrites ? 0 : modelPrice
     // Same-price reads can stay in the expression to preserve accounting for
     // overlapping usage. They do not need a separate displayed price. Keep
     // explicit zero prices visible, even when the input itself is free.
@@ -353,20 +360,18 @@ export function getDynamicPriceEntries(
       return []
     }
 
+    const isFiveMinuteWrite =
+      variable.key === 'cc' &&
+      typeof (tier as ParsedTier).cacheCreate1hPrice === 'number' &&
+      (tier as ParsedTier).cacheCreate12hPrice === undefined
     return [
       {
         key: variable.key,
         field: variable.field,
-        label:
-          variable.key === 'cc' &&
-          typeof (tier as ParsedTier).cacheCreate1hPrice === 'number'
-            ? 'Cache Creation (5m)'
-            : variable.label,
-        shortLabel:
-          variable.key === 'cc' &&
-          typeof (tier as ParsedTier).cacheCreate1hPrice === 'number'
-            ? 'Cache Write (5m)'
-            : variable.shortLabel,
+        label: isFiveMinuteWrite ? 'Cache Creation (5m)' : variable.label,
+        shortLabel: isFiveMinuteWrite
+          ? 'Cache Write (5m)'
+          : variable.shortLabel,
         labelKind: 'i18n' as const,
         value,
         formatted: formatDynamicUnitPrice(value, options),

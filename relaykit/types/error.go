@@ -95,7 +95,15 @@ type NewAPIError struct {
 	errorType      ErrorType
 	errorCode      ErrorCode
 	StatusCode     int
+	RetryAfter     string `json:"-"`
 	Metadata       json.RawMessage
+}
+
+// WriteRetryAfter applies only to the final throttled or unavailable response.
+func (e *NewAPIError) WriteRetryAfter(h http.Header) {
+	if e != nil && e.RetryAfter != "" && (e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusServiceUnavailable) {
+		h.Set("Retry-After", e.RetryAfter)
+	}
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.

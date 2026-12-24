@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -9,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/tokenkit"
+	"github.com/tidwall/gjson"
 )
 
 // ResponsesUsageAccumulator owns the accounting facts for one Responses stream.
@@ -35,11 +38,24 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	if a == nil || event == nil || a.finished {
 		return
 	}
+	var responseUsage gjson.Result
+	if a.info != nil && a.info.ChannelMeta != nil && a.info.ChannelSetting.CacheWriteBillingGroups != nil && bytes.Contains(raw, []byte(`"usage"`)) {
+		wire := gjson.ParseBytes(raw)
+		responseUsage = wire.Get("response.usage")
+		// Some CPA streams report usage at the event level as well. Merge
+		// the two cumulative snapshots, with the nested Responses object last.
+		if outer := wire.Get("usage"); outer.IsObject() {
+			var usage dto.Usage
+			if common.UnmarshalJsonStr(outer.Raw, &usage) == nil {
+				ApplyResponsesWireUsage(a.info, a.usage, &usage, outer)
+			}
+		}
+	}
 	if event.Response != nil {
 		a.info.ObserveResponseModel(event.Response.Model)
 		// Providers may report cumulative usage before the terminal frame.
 		// Merge snapshots so a later interruption retains observed work.
-		ApplyResponsesUsage(a.usage, event.Response.Usage)
+		ApplyResponsesWireUsage(a.info, a.usage, event.Response.Usage, responseUsage)
 	}
 	a.started = true
 	ObserveResponsesOutcome(a.info, event)
@@ -150,6 +166,61 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 		info.StreamStatus.MarkCancelled()
 	case event.Type == "response.completed" || event.Type == "response.done" || responseStatus == "completed":
 		info.StreamStatus.MarkCompleted()
+	}
+}
+
+// ApplyResponsesWireUsage accepts CPA's reported write-count aliases only on
+// channels configured for group cache-write billing. Read the upstream usage
+// before any cache-write fields are omitted from the downstream response.
+func ApplyResponsesWireUsage(info *relaycommon.RelayInfo, dst, src *dto.Usage, wire gjson.Result) {
+	ApplyResponsesUsage(dst, src)
+	if dst == nil || src == nil || info == nil || info.ChannelMeta == nil || info.ChannelSetting.CacheWriteBillingGroups == nil || !wire.IsObject() {
+		return
+	}
+	writes, reported := reportedResponsesCacheWrites(wire)
+	if reported {
+		mergeReportedCacheWrites(dst, writes)
+	}
+	if native := wire.Get("billing_usage.openai_usage"); native.IsObject() && dst.BillingUsage != nil && dst.BillingUsage.OpenAIUsage != nil {
+		// A native snapshot can supply its own authoritative count.
+		measured := dst.BillingUsage.OpenAIUsage
+		if count, ok := reportedResponsesCacheWrites(native); ok {
+			mergeReportedCacheWrites(measured, count)
+		} else if reported && measured.PromptTokensDetails.CacheCreationTokensTotal() == 0 &&
+			(measured.InputTokensDetails == nil || measured.InputTokensDetails.CacheCreationTokensTotal() == 0) {
+			mergeReportedCacheWrites(measured, writes)
+		}
+	}
+}
+
+func reportedResponsesCacheWrites(usage gjson.Result) (int, bool) {
+	var writes int
+	var reported bool
+	for _, details := range []gjson.Result{usage.Get("input_tokens_details"), usage.Get("prompt_tokens_details"), usage} {
+		details.ForEach(func(key, value gjson.Result) bool {
+			switch key.Str {
+			case "cache_write_tokens", "cached_creation_tokens", "cache_creation_tokens", "cache_creation_input_tokens", "cacheWriteTokens", "cacheCreationTokens":
+				if value.Type == gjson.Number {
+					if count, err := strconv.Atoi(value.Raw); err == nil && count >= 0 {
+						writes, reported = max(writes, count), true
+					}
+				}
+			}
+			return true
+		})
+	}
+	return writes, reported
+}
+
+func mergeReportedCacheWrites(usage *dto.Usage, writes int) {
+	if usage.InputTokensDetails == nil {
+		usage.InputTokensDetails = &dto.InputTokenDetails{}
+	}
+	// As with MergeUsageNonZero, a later empty cumulative counter does
+	// not erase already observed work on an interrupted stream.
+	if writes > 0 {
+		usage.InputTokensDetails.CacheWriteTokens = writes
+		usage.PromptTokensDetails.CacheWriteTokens = writes
 	}
 }
 

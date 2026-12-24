@@ -27,12 +27,13 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	p := float64(usage.PromptTokens)
 	c := float64(usage.CompletionTokens)
 	cr := float64(usage.PromptTokensDetails.CachedTokens)
-	cc5m := float64(usage.PromptTokensDetails.CacheCreationTokensTotal())
+	cc := float64(usage.PromptTokensDetails.CacheCreationTokensTotal())
 	cc1h := float64(0)
+	cc12h := float64(0)
 
 	if usage.UsageSemantic == "anthropic" {
 		cc1h = float64(usage.ClaudeCacheCreation1hTokens)
-		cc5m = float64(usage.ClaudeCacheCreation5mTokens)
+		cc = float64(usage.ClaudeCacheCreation5mTokens)
 	}
 
 	img := float64(usage.PromptTokensDetails.ImageTokens)
@@ -76,7 +77,7 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	// Claude: input_tokens is text-only, so add cache read + cache creation.
 	inputLen := p
 	if isClaudeUsageSemantic {
-		inputLen = p + cr + cc5m + cc1h
+		inputLen = p + cr + cc + cc1h
 	}
 
 	if isClaudeUsageSemantic {
@@ -89,8 +90,15 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		if usedVars["cr"] {
 			p -= cr
 		}
+		// Existing expressions price every OpenAI write through cc. Only split
+		// the measured 12h subset when it has its own price.
+		if usedVars["cc12h"] && usage.UsageSemantic != dto.BillingUsageSemanticAnthropic {
+			cc12h = float64(usage.PromptTokensDetails.CacheWrite12hTokens())
+			cc -= cc12h
+			p -= cc12h
+		}
 		if usedVars["cc"] {
-			p -= cc5m
+			p -= cc
 		}
 		if usedVars["cc1h"] {
 			p -= cc1h
@@ -126,8 +134,9 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		C:     c,
 		Len:   inputLen,
 		CR:    cr,
-		CC:    cc5m,
+		CC:    cc,
 		CC1h:  cc1h,
+		CC12h: cc12h,
 		Img:   img,
 		ImgCR: imgCR,
 		ImgO:  imgO,

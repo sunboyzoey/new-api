@@ -43,15 +43,15 @@ func SaveEarlyResponseAlias(userID, channelID int, alias, upstreamID string) err
 	return responsesAliasCache().SetWithTTL(fmt.Sprintf("%d:%d:%s", userID, channelID, alias), upstreamID, 30*24*time.Hour)
 }
 
-// SaveFallbackResponseOwner records an identity only on a successful
-// fallback or its continuations. The public ID and channel-scoped upstream
+// SaveFallbackResponseOwner records an identity for a fallback, an alternate
+// initial route, or their continuations. The public ID and channel-scoped upstream
 // identity resolve together even when other turns share a prompt cache.
 func SaveFallbackResponseOwner(c *gin.Context, channelID int, publicID, upstreamID string) error {
 	if channelID <= 0 || upstreamID == "" || len(upstreamID) > 512 {
 		return nil
 	}
 	fallback := common.GetContextKeyBool(c, constant.ContextKeyResponsesChannelFailover) && len(c.GetStringSlice("use_channel")) > 1
-	if !fallback && common.GetContextKeyInt(c, constant.ContextKeyResponsesOwnerChannel) != channelID {
+	if !fallback && c.GetInt(responsesCanaryChannel) != channelID && common.GetContextKeyInt(c, constant.ContextKeyResponsesOwnerChannel) != channelID {
 		return nil
 	}
 	key := fmt.Sprintf("owner:%d:%s", common.GetContextKeyInt(c, constant.ContextKeyUserId), publicID)

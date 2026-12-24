@@ -3,6 +3,7 @@ package openai
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,11 +68,14 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		if status == "completed" && info.ChannelMeta != nil {
 			service.RecordFallbackResponseOwner(c, info.ChannelId, responsesResponse.ID)
 		}
-		service.IOCopyBytesGracefully(c, resp, responseBody)
 	}
 
 	usage := &dto.Usage{}
-	service.ApplyResponsesUsage(usage, responsesResponse.Usage)
+	var rawUsage gjson.Result
+	if responsesResponse.Usage != nil && info.ChannelMeta != nil && info.ChannelSetting.CacheWriteBillingGroups != nil {
+		rawUsage = gjson.GetBytes(responseBody, "usage")
+	}
+	service.ApplyResponsesWireUsage(info, usage, responsesResponse.Usage, rawUsage)
 	observeNativeResponsesTools(info, responsesResponse.Output, responseBody)
 	if failure != nil {
 		if ResponsesRequestReplaySafe(info) && ResponsesHTTPFailureReplaySafe(responseBody) {
@@ -83,6 +87,10 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			return usage, failure
 		}
 		return nil, failure
+	}
+	wroteBody := service.CopyResponseBytes(c, resp, service.FilterPublicCacheWriteUsage(info, responseBody))
+	if helper.FlushResponseBody(c) && wroteBody && info.ChannelMeta != nil {
+		service.RecordDeliveredResponseTools(c, info.ChannelId, gjson.ParseBytes(responseBody))
 	}
 	return usage, nil
 }
@@ -161,7 +169,7 @@ func ResponsesHTTPFailureUsage(info *relaycommon.RelayInfo, body []byte) (*dto.U
 			if err := common.UnmarshalJsonStr(raw.Raw, &source); err != nil {
 				observedWork = true
 			} else {
-				service.ApplyResponsesUsage(usage, &source)
+				service.ApplyResponsesWireUsage(info, usage, &source, raw)
 			}
 		}
 		for _, item := range payload.Get("output").Array() {
@@ -261,30 +269,25 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}}
 	}
 
+	watch := info.ResponsesFirstEventDeadline
 	var continuation *responsesContinuation
 	if progressiveRetry {
 		continuation = beginResponsesContinuation(c, info)
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-
-		// Decode once before deciding whether this event can reach the client.
-		var streamResponse dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
-			if managed {
-				upstreamFailure = true
-				attemptError = types.WithOpenAIError(types.OpenAIError{Code: "server_error", Type: "server_error", Message: "invalid upstream Responses event"}, http.StatusBadGateway)
-				sr.Stop(attemptError)
+	var initial responsesInitialBuffer
+	if progressiveRetry && watch != nil {
+		initial.delay, initial.limit = watch.InitialBufferDelay, watch.InitialBufferBytes
+	}
+	processFrame := func(frame responsesStreamFrame, sr *helper.StreamResult) {
+		if frame.observed {
+			if err := context.Cause(info.ResponsesFirstEventDeadline.Context); err != nil {
+				sr.Stop(err)
 				return
 			}
-			sr.Error(err)
-			return
 		}
-		if streamResponse.Response != nil {
-			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
-		}
-		readable, answer := responsesStreamText(&streamResponse)
+		data, streamResponse := frame.raw, *frame.event
+		readable, answer, emptyQueued := frame.readable, frame.answer, frame.emptyQueued
 		if managed {
 			if streamResponse.Type == "" {
 				upstreamFailure = true
@@ -292,12 +295,10 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				sr.Stop(attemptError)
 				return
 			}
-			status := gjson.Get(data, "response.status").String()
-			failed := streamResponse.Type == "error" || streamResponse.Type == "response.error" || streamResponse.Type == "response.failed" || status == "failed"
-			cancelled := streamResponse.Type == "response.cancelled" || streamResponse.Type == "response.canceled" || status == "cancelled" || status == "canceled"
+			failed, cancelled := frame.failure()
 			keepalive := progressiveRetry && responsesTransportKeepalive(streamResponse.Type, data)
 			if progressiveRetry && replaySafe && !keepalive {
-				replaySafe = responsesEventReplaySafe(&streamResponse)
+				replaySafe = responsesEventReplaySafe(&streamResponse) && (streamResponse.Type != "response.queued" || emptyQueued)
 			}
 			if failed || (channelFailover && cancelled) {
 				upstreamFailure = true
@@ -341,7 +342,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				return
 			}
 			if progressiveRetry {
-				accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+				if !frame.observed {
+					accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+				}
 				if keepalive || (!forwarding && info.StreamStatus.ResponseOutcome() == "" && !readable && replaySafe) {
 					// A transport heartbeat belongs to this connection only. A new
 					// channel can answer without reproducing it in the public prefix.
@@ -361,8 +364,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 					return
 				}
 				if !forwarding {
-					// Publish the first human-readable event immediately. Only prior
-					// lifecycle and tool frames need to drain before it.
+					// Drain the prelude before publishing the first output selected for delivery.
 					forwarding = true
 					err := attemptFrames.replay(func(frame string) error {
 						payload, emit, err := continuation.reconcile(frame)
@@ -384,7 +386,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 						}
 						event.Type = typ
 						helper.ExtendWriteDeadline(c)
-						if err := helper.ResponseChunkData(c, event, payload); err != nil {
+						if err := helper.PublicResponseChunkData(c, info, event, payload); err != nil {
 							info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 							return service.NewDownstreamDisconnectError()
 						}
@@ -433,6 +435,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				lifecycleOnly = lifecycleOnly || (streamResponse.Type == "response.content_part.added" && gjson.Get(data, "part.type").String() == "output_text" && gjson.Get(data, "part.text").String() == "")
 				lifecycleOnly = lifecycleOnly || (streamResponse.Type == "response.output_text.delta" && streamResponse.Delta == "")
 				switch streamResponse.Type {
+				case "response.queued":
+					lifecycleOnly = emptyQueued
+					if emptyQueued && (!ResponsesRequestReplaySafe(info) || common.GetContextKeyBool(c, constant.ContextKeyResponsesBoundHistory) || common.GetContextKeyInt(c, constant.ContextKeyResponsesOwnerChannel) > 0) {
+						// Holding a queue notice does not make a tool invocation or bound history replayable.
+						replaySafe = false
+					}
 				case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
 					"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
 					"response.reasoning_text.delta", "response.reasoning_text.done":
@@ -485,7 +493,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 						return
 					}
 					event.Type = typ
-					if err := helper.ResponseChunkData(c, event, rewritten); err != nil {
+					if err := helper.PublicResponseChunkData(c, info, event, rewritten); err != nil {
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 						attemptError = service.NewDownstreamDisconnectError()
 						sr.Stop(err)
@@ -524,13 +532,16 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if continuation == nil && (eventType == "response.completed" || eventType == "response.done") && info.ChannelMeta != nil && streamResponse.Response != nil && (info.EarlyResponses == nil || info.EarlyResponses.SentAt.IsZero()) {
 			service.RecordFallbackResponseOwner(c, info.ChannelId, streamResponse.Response.ID)
 		}
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+		if err := helper.PublicResponseChunkData(c, info, streamResponse, data); err != nil {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			if managed {
 				attemptError = service.NewDownstreamDisconnectError()
 			}
 			sr.Stop(err)
 			return
+		}
+		if (eventType == "response.completed" || eventType == "response.done") && info.ChannelMeta != nil && c.GetBool("responses_tool_terminal_delivered") {
+			service.RecordDeliveredResponseTools(c, info.ChannelId, gjson.Get(data, "response"))
 		}
 		if answer && info.FirstTextTime.IsZero() {
 			info.FirstTextTime = time.Now()
@@ -544,6 +555,44 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			}
 			sr.Done()
 		}
+	}
+	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+
+		// Decode once before deciding whether this event can reach the client.
+		var streamResponse dto.ResponsesStreamResponse
+		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
+			if managed {
+				upstreamFailure = true
+				attemptError = types.WithOpenAIError(types.OpenAIError{Code: "server_error", Type: "server_error", Message: "invalid upstream Responses event"}, http.StatusBadGateway)
+				sr.Stop(attemptError)
+				return
+			}
+			sr.Error(err)
+			return
+		}
+		if streamResponse.Response != nil {
+			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
+		}
+		readable, answer := responsesStreamText(&streamResponse)
+		emptyQueued := streamResponse.Type == "response.queued" && emptyQueuedPrelude(data)
+		if watch != nil {
+			keepWatching, err := observeResponsesDeadline(watch, &streamResponse, data, readable, emptyQueued)
+			if err != nil {
+				upstreamFailure = true
+				sr.Stop(err)
+				return
+			}
+			if !keepWatching {
+				watch = nil
+			}
+		}
+		frame := responsesStreamFrame{raw: data, event: &streamResponse, readable: readable, answer: answer, emptyQueued: emptyQueued}
+		if forwarding || initial.delay == 0 {
+			processFrame(frame, sr)
+			return
+		}
+		initial.handle(frame, sr, attemptFrames.size, accumulator, processFrame)
 	})
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
@@ -555,6 +604,13 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		clientGone := !terminalDelivered && (c.Request.Context().Err() != nil || outcome.EndReason == relaycommon.StreamEndReasonClientGone || outcome.EndReason == relaycommon.StreamEndReasonPingFail)
 		if attemptError == nil && clientGone {
 			attemptError = service.NewDownstreamDisconnectError()
+		}
+		if d := info.ResponsesFirstEventDeadline; !terminalDelivered && !clientGone && d != nil && context.Cause(d.Context) == relaycommon.ErrResponsesProgressTimeout {
+			upstreamFailure = !delivered && !c.GetBool("responses_content_delivered") && replaySafe
+			attemptError = types.WithOpenAIError(types.OpenAIError{Code: "stream_progress_timeout", Type: "server_error", Message: relaycommon.ErrResponsesProgressTimeout.Error()}, http.StatusGatewayTimeout)
+			if !upstreamFailure {
+				types.ErrOptionWithSkipRetry()(attemptError)
+			}
 		}
 		if attemptError == nil && outcome.Response == relaycommon.ResponseOutcomeUnknown {
 			switch outcome.EndReason {
@@ -755,6 +811,26 @@ func (f *responsesAttemptFrames) close() {
 	f.memory = bytes.Buffer{}
 }
 
+// A provider can attach output, usage or work identifiers to a queue notice.
+// Only a foreground queue snapshot with no work may be held for failover.
+func emptyQueuedPrelude(data string) bool {
+	event := gjson.Parse(data)
+	response := event.Get("response")
+	if !hasOnlyResponseFields(event, "type", "sequence_number", "response") ||
+		!hasOnlyResponseFields(response, "id", "object", "created_at", "model", "status", "output", "usage", "error", "incomplete_details", "background", "store") {
+		return false
+	}
+	if background := response.Get("background"); background.Exists() && background.Type != gjson.False {
+		return false
+	}
+	if store := response.Get("store"); store.Exists() && store.Type != gjson.False {
+		return false
+	}
+	output := response.Get("output")
+	return response.Get("status").Str == "queued" && output.IsArray() && output.Get("#").Int() == 0 &&
+		response.Get("usage").Type == gjson.Null && response.Get("error").Type == gjson.Null && response.Get("incomplete_details").Type == gjson.Null
+}
+
 // Keep only recognized, content-free reasoning frames private until an attempt
 // produces output. An unknown extension could describe usage or tool work.
 func emptyReasoningPrelude(data, kind string) bool {
@@ -818,8 +894,10 @@ func hasOnlyResponseFields(object gjson.Result, allowed ...string) bool {
 		return false
 	}
 	known := true
+	seen := make(map[string]bool, len(allowed))
 	object.ForEach(func(key, _ gjson.Result) bool {
-		known = slices.Contains(allowed, key.Str)
+		known = !seen[key.Str] && slices.Contains(allowed, key.Str)
+		seen[key.Str] = true
 		return known
 	})
 	return known

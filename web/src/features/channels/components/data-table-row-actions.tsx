@@ -33,6 +33,7 @@ import {
   Trash2,
   RefreshCw,
   Loader2,
+  Brain,
 } from 'lucide-react'
 import { useContext, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -93,6 +94,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
+  )
+  const canOperate = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.OPERATE
   )
 
   const handleEdit = () => {
@@ -163,6 +169,27 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
+      {canOperate && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='ghost'
+                size='icon-sm'
+                aria-label={t('Intelligence test')}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setCurrentRow(channel)
+                  setOpen('intelligence-test')
+                }}
+              />
+            }
+          >
+            <Brain className='size-4' />
+          </TooltipTrigger>
+          <TooltipContent>{t('Intelligence test')}</TooltipContent>
+        </Tooltip>
+      )}
       {layout !== 'card' && (
         <Tooltip>
           <TooltipTrigger

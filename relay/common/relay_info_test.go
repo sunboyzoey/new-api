@@ -210,6 +210,32 @@ func TestGenRelayInfoKeepsOriginAndLeavesBillingUnset(t *testing.T) {
 	assert.Equal(t, model, info.GetBillingModelName())
 }
 
+func TestInitChannelMetaScopesCacheWriteBillingToRequestedModel(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	groups := []string{"refund"}
+	models := []string{"gpt-6.2-sol"}
+	scoped := dto.ChannelSettings{CacheWriteBillingGroups: &groups, CacheWriteBillingModels: &models}
+	common.SetContextKey(ctx, constant.ContextKeyChannelSetting, scoped)
+
+	alias := &RelayInfo{OriginModelName: "codex-auto-review", BillingModelName: models[0]}
+	alias.InitChannelMeta(ctx)
+	assert.Nil(t, alias.ChannelSetting.CacheWriteBillingGroups)
+	gpt := &RelayInfo{OriginModelName: models[0]}
+	gpt.InitChannelMeta(ctx)
+	assert.Equal(t, &groups, gpt.ChannelSetting.CacheWriteBillingGroups)
+
+	// The retry uses the new channel's scope, even after a scoped attempt.
+	common.SetContextKey(ctx, constant.ContextKeyChannelSetting, dto.ChannelSettings{
+		CacheWriteBillingGroups: &groups, CacheWriteBillingModels: &[]string{},
+	})
+	gpt.InitChannelMeta(ctx)
+	assert.Nil(t, gpt.ChannelSetting.CacheWriteBillingGroups)
+	common.SetContextKey(ctx, constant.ContextKeyChannelSetting, dto.ChannelSettings{CacheWriteBillingGroups: &groups})
+	alias.InitChannelMeta(ctx)
+	assert.Equal(t, &groups, alias.ChannelSetting.CacheWriteBillingGroups)
+}
+
 func TestInitChannelMetaRestoresRequestReasoningEffortForRetry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())

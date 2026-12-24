@@ -94,6 +94,16 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 func RelayErrorHandlerWithBody(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError, responseBody []byte) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
+	// Keep the scheduling hint on this attempt. A successful fallback must
+	// never inherit a failed channel's response headers.
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		value := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		if seconds, err := strconv.ParseUint(value, 10, 63); err == nil {
+			defer func() { newApiErr.RetryAfter = strconv.FormatUint(seconds, 10) }()
+		} else if date, err := http.ParseTime(value); err == nil {
+			defer func() { newApiErr.RetryAfter = date.UTC().Format(http.TimeFormat) }()
+		}
+	}
 	defer CloseResponseBodyGracefully(resp)
 	var err error
 	responseBody, err = io.ReadAll(resp.Body)

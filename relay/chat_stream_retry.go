@@ -458,10 +458,10 @@ func (w *chatAttemptWriter) finish(c *gin.Context, info *relaycommon.RelayInfo, 
 		apiErr = types.WithOpenAIError(types.OpenAIError{Code: "server_error", Type: "server_error", Message: w.err.Error()}, http.StatusBadGateway)
 	}
 	if w.writeErr != nil || clientGone {
-		apiErr = types.WithOpenAIError(types.OpenAIError{Code: "server_error", Type: "server_error", Message: "downstream connection closed"}, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		apiErr = service.NewDownstreamDisconnectError()
 	}
 	if apiErr != nil {
-		if c.GetBool("chat_retry_unsafe") || w.writeErr != nil || clientGone {
+		if c.GetBool("chat_retry_unsafe") {
 			types.ErrOptionWithSkipRetry()(apiErr)
 		}
 		if info.StreamStatus != nil {

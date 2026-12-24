@@ -16,9 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { ReactNode } from 'react'
+import { ZoomIn } from 'lucide-react'
+import { useRef, type ReactElement, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Dialog } from '@/components/dialog'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { toIntlLocale } from '@/i18n/languages'
 
@@ -30,9 +33,11 @@ export function DrawingCard(props: {
   group: string
   timestamp: number
   status: ReactNode
-  children: ReactNode
+  preview?: ReactElement
+  children?: ReactNode
 }) {
-  const { i18n } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const titleRef = useRef<HTMLSpanElement>(null)
   const date = new Date(props.timestamp)
   return (
     <Card size='sm' className='min-w-0'>
@@ -48,7 +53,39 @@ export function DrawingCard(props: {
         </div>
         <div className='flex flex-wrap items-center gap-2'>{props.status}</div>
       </CardHeader>
-      <CardContent className='mt-auto space-y-2'>{props.children}</CardContent>
+      <CardContent className='mt-auto space-y-2'>
+        {props.children}
+        {props.preview && (
+          <div className='relative'>
+            {props.preview}
+            <Dialog
+              initialFocus={titleRef}
+              title={
+                <span ref={titleRef} tabIndex={-1}>
+                  {props.model}
+                </span>
+              }
+              contentClassName='sm:max-w-5xl'
+              titleClassName='pr-8 wrap-anywhere'
+              bodyClassName='[&>img]:max-h-[75dvh] [&>iframe]:max-h-[75dvh]'
+              trigger={
+                <Button
+                  type='button'
+                  variant='ghost'
+                  className='absolute inset-0 size-full cursor-zoom-in items-end justify-end p-2 hover:bg-transparent dark:hover:bg-transparent'
+                >
+                  <span className='bg-background text-foreground flex items-center gap-1 rounded-md border px-2 py-1 text-xs shadow-sm'>
+                    <ZoomIn aria-hidden='true' />
+                    {t('Enlarge preview')}
+                  </span>
+                </Button>
+              }
+            >
+              {props.preview}
+            </Dialog>
+          </div>
+        )}
+      </CardContent>
     </Card>
   )
 }

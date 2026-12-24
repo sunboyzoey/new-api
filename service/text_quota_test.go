@@ -851,6 +851,191 @@ func TestCalculateTextQuotaSummaryBillsOpenAICacheWriteTokens(t *testing.T) {
 	})
 }
 
+func TestGroupCacheWriteSettlement(t *testing.T) {
+	const userID, tokenID, channelID = 701, 702, 703
+	const balance = 10_000
+	const expr = `len == 1000 ? tier("base", p + cr * 0.25 + cc * 2 + c * 2) : tier("wrong_length", fixed(0.0099))`
+	listed := []string{"write-priced"}
+	for _, tc := range []struct {
+		name                      string
+		groups                    *[]string
+		usingGroup                string
+		read, writeTokens, output int
+		sidecar                   bool
+		wantWrite, wantFree       int
+		wantQuota                 int
+		wantBilling               string
+	}{
+		{"unconfigured channel", nil, "regular", 400, 200, 40, false, 200, 0, 980, ""},
+		{"opted-in final group pays model write price", &listed, "write-priced", 400, 200, 40, true, 200, 0, 980, "model"},
+		{"fallback to free group", &listed, "regular", 400, 200, 40, true, 0, 200, 580, "free"},
+		{"empty list waives writes", &[]string{}, "write-priced", 400, 200, 40, false, 0, 200, 580, "free"},
+		{"missing write usage", &listed, "regular", 400, 0, 40, false, 0, 0, 780, ""},
+		{"overlapping prefixes retain paid reads", &listed, "regular", 400, 930, 0, false, 0, 600, 100, "free"},
+		{"fully overlapping read and write", &listed, "regular", 1000, 600, 0, false, 0, 0, 250, "free"},
+		{"entire prompt is free", &listed, "regular", 0, 1000, 0, false, 0, 1000, 0, "free"},
+	} {
+		modes := []string{"ratio", "expression"}
+		if tc.sidecar {
+			modes = append(modes, "audio expression", "TTL expression", "zero write price", "without cc")
+		}
+		if tc.wantQuota == 0 {
+			modes = append(modes, "fixed price", "fixed expression", "tool surcharge")
+		}
+		for _, mode := range modes {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				truncate(t)
+				seedUser(t, userID, balance)
+				seedToken(t, tokenID, userID, "billing-test", balance)
+				seedChannel(t, channelID)
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+				info := &relaycommon.RelayInfo{
+					UserId: userID, TokenId: tokenID, TokenKey: "billing-test",
+					UserGroup: "write-priced", UsingGroup: tc.usingGroup,
+					ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channelID, ChannelSetting: dto.ChannelSettings{CacheWriteBillingGroups: tc.groups}},
+					StartTime:   time.Now(), RelayFormat: types.RelayFormatOpenAIResponses,
+					OriginModelName: "group-cache-test", ForcePreConsume: true,
+					UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+					PriceData: hosttypes.PriceData{ModelRatio: 1, CacheRatio: 0.25, CacheCreationRatio: 2,
+						CompletionRatio: 2, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+				}
+				wantQuota := tc.wantQuota
+				expression := expr
+				switch mode {
+				case "ratio":
+					expression = ""
+				case "TTL expression":
+					expression = `len == 1000 ? tier("base", p + cr * 0.25 + cc * 2 + cc12h * 4 + c * 2) : tier("wrong_length", fixed(0.0099))`
+					if tc.wantBilling == "model" {
+						wantQuota += 80 * (4 - 2)
+					}
+				case "zero write price":
+					expression = `tier("base", p + cr * 0.25 + c * 2 + cc * 0)`
+					if tc.wantBilling == "model" {
+						wantQuota = 580
+					}
+				case "without cc":
+					expression = `tier("base", p + cr * 0.25 + c * 2)`
+					if tc.wantBilling == "model" {
+						wantQuota = 780
+					}
+				case "fixed price":
+					info.PriceData.UsePrice = true
+					info.PriceData.ModelPrice = 0.001
+					expression = ""
+					wantQuota = common.QuotaRound(common.QuotaPerUnit * 0.001)
+				case "fixed expression":
+					expression = `len == 1000 ? tier("fixed", fixed(0.001)) : tier("wrong", fixed(0.0099))`
+					wantQuota = 1000
+				case "tool surcharge":
+					const tool = "group_cache_billing_test"
+					operation_setting.SetToolPriceForTest(tool, 2)
+					t.Cleanup(func() { operation_setting.DeleteToolPriceForTest(tool) })
+					info.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{tool: {CallCount: 1}}}
+					wantQuota = common.QuotaRound(common.QuotaPerUnit * 0.002)
+				}
+				if expression != "" {
+					info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+						BillingMode: "tiered_expr", ExprString: expression, ExprHash: billingexpr.ExprHashString(expression),
+						GroupRatio: 1, QuotaPerUnit: 1_000_000,
+					}
+				}
+				require.Nil(t, PreConsumeBilling(ctx, 1000, info))
+				details := dto.InputTokenDetails{CachedTokens: tc.read, CacheWriteTokens: tc.writeTokens}
+				usage := &dto.Usage{PromptTokens: 1000, CompletionTokens: tc.output, TotalTokens: 1000 + tc.output,
+					PromptTokensDetails: details, InputTokensDetails: &details}
+				if tc.sidecar {
+					details.CacheWriteTokensDetails = &dto.CacheWriteTokenDetails{TTL30mTokens: tc.writeTokens - 80, TTL12hTokens: 80}
+					sidecar := dto.NewOpenAIResponsesBillingUsage(usage)
+					if mode == "TTL expression" {
+						// Older relays keep the complete split in the public response
+						// while exporting only the aggregate in their billing sidecar.
+						sidecar.OpenAIUsage.InputTokensDetails.CacheWriteTokensDetails = nil
+						usage.BillingUsage = sidecar
+					} else {
+						usage = &dto.Usage{BillingUsage: sidecar}
+					}
+				}
+				before, err := common.Marshal(usage)
+				require.NoError(t, err)
+				if mode == "audio expression" {
+					PostAudioConsumeQuota(ctx, info, usage, "")
+				} else {
+					PostTextConsumeQuota(ctx, info, usage, nil)
+				}
+				after, err := common.Marshal(usage)
+				require.NoError(t, err)
+				assert.JSONEq(t, string(before), string(after))
+
+				var log model.Log
+				require.NoError(t, model.LOG_DB.Where("user_id = ?", userID).Take(&log).Error)
+				assert.Equal(t, tc.usingGroup, log.Group)
+				assert.Equal(t, 1000, log.PromptTokens)
+				assert.Equal(t, wantQuota, log.Quota)
+				var other struct {
+					Read          int                      `json:"cache_tokens"`
+					Reported      int                      `json:"cache_write_tokens"`
+					Priced        int                      `json:"cache_creation_tokens"`
+					Free          int                      `json:"free_cache_write_tokens"`
+					WriteBilling  string                   `json:"cache_write_billing"`
+					BillingTokens *billingexpr.TokenParams `json:"billing_tokens"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+				if tc.wantFree > 0 && expression != "" && mode != "fixed expression" {
+					require.NotNil(t, other.BillingTokens)
+					assert.Equal(t, float64(1000), other.BillingTokens.Len)
+					assert.Equal(t, float64(1000-tc.read-tc.wantFree), other.BillingTokens.P)
+					assert.Zero(t, other.BillingTokens.CC)
+					assert.Zero(t, other.BillingTokens.CC12h)
+				}
+				if mode == "TTL expression" && tc.wantBilling == "model" {
+					require.NotNil(t, other.BillingTokens)
+					assert.Equal(t, float64(tc.writeTokens-80), other.BillingTokens.CC)
+					assert.Equal(t, float64(80), other.BillingTokens.CC12h)
+				}
+				assert.Equal(t, tc.read, other.Read)
+				assert.Equal(t, tc.writeTokens, other.Reported)
+				assert.Equal(t, tc.wantWrite, other.Priced)
+				assert.Equal(t, tc.wantFree, other.Free)
+				assert.Equal(t, tc.wantBilling, other.WriteBilling)
+				remaining, err := model.GetUserQuota(userID, true)
+				require.NoError(t, err)
+				assert.Equal(t, balance-wantQuota, remaining)
+				var token model.Token
+				require.NoError(t, model.DB.First(&token, tokenID).Error)
+				assert.Equal(t, balance-wantQuota, token.RemainQuota)
+			})
+		}
+	}
+}
+
+func TestEffectiveBillingUsageCacheWriteRetention(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		nativeTotal, outerTotal int
+		nativeSplit, outerSplit *dto.CacheWriteTokenDetails
+		want12h                 int
+	}{
+		{"older Chat sidecar", 10, 10, nil, &dto.CacheWriteTokenDetails{TTL30mTokens: 3, TTL12hTokens: 7}, 7},
+		{"native zero wins", 10, 10, &dto.CacheWriteTokenDetails{}, &dto.CacheWriteTokenDetails{TTL12hTokens: 10}, 0},
+		{"native split wins", 10, 10, &dto.CacheWriteTokenDetails{TTL12hTokens: 4}, &dto.CacheWriteTokenDetails{TTL12hTokens: 10}, 4},
+		{"different total", 7, 10, nil, &dto.CacheWriteTokenDetails{TTL30mTokens: 3, TTL12hTokens: 7}, 0},
+		{"incomplete split", 10, 10, nil, &dto.CacheWriteTokenDetails{TTL30mTokens: 3, TTL12hTokens: 6}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sidecar := dto.NewOpenAIChatBillingUsage(&dto.Usage{PromptTokens: 40,
+				PromptTokensDetails: dto.InputTokenDetails{CacheWriteTokens: tc.nativeTotal, CacheWriteTokensDetails: tc.nativeSplit}})
+			usage := &dto.Usage{BillingUsage: sidecar, PromptTokens: 40,
+				PromptTokensDetails: dto.InputTokenDetails{CacheWriteTokens: tc.outerTotal, CacheWriteTokensDetails: tc.outerSplit}}
+			effective := effectiveBillingUsage(usage)
+			assert.Equal(t, tc.want12h, effective.PromptTokensDetails.CacheWrite12hTokens())
+			assert.Equal(t, tc.nativeTotal, effective.PromptTokensDetails.CacheCreationTokensTotal())
+			assert.Equal(t, tc.nativeSplit, sidecar.OpenAIUsage.PromptTokensDetails.CacheWriteTokensDetails)
+		})
+	}
+}
+
 func TestCalculateTextQuotaSummarySeparatesOpenRouterCacheReadFromPromptBilling(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

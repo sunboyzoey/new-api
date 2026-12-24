@@ -49,7 +49,7 @@ func ComputeTieredQuotaWithRequest(snap *BillingSnapshot, params TokenParams, re
 		CrossedTier:            crossed,
 		Clamp:                  clamp,
 	}
-	if trace.BillingUnit == BillingUnitToken && UsedVarsByHash(snap.ExprString, snap.ExprHash)["img_cr"] {
+	if vars := UsedVarsByHash(snap.ExprString, snap.ExprHash); trace.BillingUnit == BillingUnitToken && (vars["img_cr"] || vars["cc12h"]) {
 		result.BillingTokens = &params
 	}
 	return result, nil

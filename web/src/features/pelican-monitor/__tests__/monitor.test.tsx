@@ -17,7 +17,9 @@ import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
+import type { GroupSummary } from '../api'
 import { MonitorConfiguration } from '../config'
+import { GroupTestDisclosure } from '../group-history'
 import { reviewedHtmlTrial } from '../html-trial-document'
 import { PelicanResults } from '../results'
 
@@ -90,10 +92,45 @@ function renderQuery(children: React.ReactNode) {
       mutations: { retry: false },
     },
   })
-  return render(
-    <QueryClientProvider client={client}>{children}</QueryClientProvider>
-  )
+  return render(children, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  })
 }
+
+it('uses the server cursor when historical drawings are returned in a different order', async () => {
+  vi.mocked(api.get).mockImplementation(async (_, config) => ({
+    data: {
+      success: true,
+      data:
+        config?.params?.before === 17
+          ? {
+              items: [{ ...newest, id: 16, model: 'older-drawing' }],
+              has_more: false,
+            }
+          : {
+              items: [
+                { ...newest, id: 22 },
+                { ...newest, id: 19 },
+              ],
+              has_more: true,
+              next_before: 17,
+            },
+    },
+  }))
+  const user = userEvent.setup()
+  renderQuery(
+    <GroupTestDisclosure group={group as GroupSummary} defaultExpanded />
+  )
+  await user.click(await screen.findByRole('button', { name: 'Next' }))
+  expect(await screen.findByText('older-drawing')).toBeVisible()
+  expect(api.get).toHaveBeenLastCalledWith(
+    '/api/pelican/results',
+    expect.objectContaining({ params: { before: 17, target: group.id } })
+  )
+})
+
 afterEach(async () => {
   useAuthStore.setState(useAuthStore.getInitialState(), true)
   vi.unstubAllGlobals()
@@ -133,7 +170,7 @@ it.each([
   }
 )
 
-it('opens each group history by default and lets each group collapse and reopen independently', async () => {
+it('shows one latest drawing in each collapsed group and expands each history independently', async () => {
   const user = userEvent.setup()
   const otherSVG =
     '<svg xmlns="http://www.w3.org/2000/svg"><rect width="8" height="8"/></svg>'
@@ -159,6 +196,7 @@ it('opens each group history by default and lets each group collapse and reopen 
         success: true,
         data: {
           items: [
+            { ...newest, id: 99, status: 'running', svg: '' },
             newest,
             {
               ...newest,
@@ -167,6 +205,15 @@ it('opens each group history by default and lets each group collapse and reopen 
               group: 'group-B',
               model: 'model-B',
               svg: otherSVG,
+            },
+            { ...newest, id: 21, model: 'older-A', svg: otherSVG },
+            {
+              ...newest,
+              id: 31,
+              target_id: 'target-B',
+              group: 'group-B',
+              model: 'older-B',
+              svg,
             },
             {
               ...newest,
@@ -197,8 +244,8 @@ it('opens each group history by default and lets each group collapse and reopen 
   const collection = within(card)
   const other = within(screen.getByRole('region', { name: 'group-B' }))
   const otherToggle = other.getByRole('button', { name: /Intelligence test/ })
-  expect(toggle).toHaveAttribute('aria-expanded', 'true')
-  expect(otherToggle).toHaveAttribute('aria-expanded', 'true')
+  expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  expect(otherToggle).toHaveAttribute('aria-expanded', 'false')
   expect(within(toggle).getByText('chosen-model')).toBeInTheDocument()
   expect(within(toggle).getByTitle('Drawing valid')).toHaveClass('text-success')
   expect(within(toggle).getByText('second-model')).toBeInTheDocument()
@@ -213,19 +260,31 @@ it('opens each group history by default and lets each group collapse and reopen 
     `data:image/svg+xml;charset=utf-8,${encodeURIComponent(otherSVG)}`
   )
   expect(api.get).toHaveBeenCalledTimes(2)
+  expect(collection.getAllByRole('img', drawing)).toHaveLength(1)
+  expect(other.getAllByRole('img', drawing)).toHaveLength(1)
+  expect(screen.queryByText('older-A')).not.toBeInTheDocument()
+  expect(screen.queryByText('older-B')).not.toBeInTheDocument()
+  expect(screen.queryByText('Test timed out')).not.toBeInTheDocument()
   toggle.focus()
   await user.keyboard('{Enter}')
-  expect(toggle).toHaveAttribute('aria-expanded', 'false')
-  expect(collection.queryByRole('img', drawing)).not.toBeInTheDocument()
-  expect(other.getByRole('img', drawing)).toBeInTheDocument()
-  await user.click(otherToggle)
+  expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  expect(collection.getAllByRole('img', drawing)).toHaveLength(2)
+  expect(collection.getByText('older-A')).toBeVisible()
   expect(otherToggle).toHaveAttribute('aria-expanded', 'false')
-  expect(other.queryByRole('img', drawing)).not.toBeInTheDocument()
+  expect(other.getAllByRole('img', drawing)).toHaveLength(1)
+  await user.click(otherToggle)
+  expect(otherToggle).toHaveAttribute('aria-expanded', 'true')
+  expect(other.getAllByRole('img', drawing)).toHaveLength(2)
   await user.click(toggle)
+  expect(toggle).toHaveAttribute('aria-expanded', 'false')
   expect(await collection.findByRole('img', drawing)).toBeInTheDocument()
-  expect(otherToggle).toHaveAttribute('aria-expanded', 'false')
+  expect(collection.queryByText('older-A')).not.toBeInTheDocument()
+  expect(otherToggle).toHaveAttribute('aria-expanded', 'true')
   await user.click(otherToggle)
+  expect(otherToggle).toHaveAttribute('aria-expanded', 'false')
   expect(await other.findByRole('img', drawing)).toBeInTheDocument()
+  await user.click(toggle)
+  expect(collection.getAllByRole('img', drawing)).toHaveLength(2)
   expect(screen.queryByRole('button', { name: 'Next' })).not.toBeInTheDocument()
   expect(await screen.findByText('Test timed out')).toBeInTheDocument()
   expect(
@@ -284,6 +343,12 @@ it.each([
     }))
     renderQuery(<PelicanResults />)
     await screen.findByText('result-20')
+    const user = userEvent.setup()
+    for (const toggle of screen.getAllByRole('button', {
+      name: /Intelligence test/,
+    })) {
+      await user.click(toggle)
+    }
     if (recent) await screen.findByTitle('One-time HTML drawing test')
     expect(
       screen.getAllByRole('img', { name: 'Pelican bicycle SVG drawing' })
@@ -365,8 +430,162 @@ it('shows local traffic rates and remote probe rates with their own group', asyn
     remoteCard.getByText('Test failure rate').nextElementSibling
   ).toHaveTextContent('25%')
   expect(
-    remoteCard.getByText('Cache hit rate').nextElementSibling
+    remoteCard.getByText('Cache hit rate', { selector: 'dt' })
+      .nextElementSibling
   ).toHaveTextContent('Unknown')
+})
+
+it.each([
+  [85, 3, '85%', '3%'],
+  [90, 5, '90%', '5%'],
+  [95.1, 0.1, '95.1%', '0.1%'],
+  [99.9, 0.5, '99.9%', '0.5%'],
+] as const)(
+  'renders server supplied simulated rates %s and %s for arbitrary group names',
+  async (cache, errors, cacheLabel, errorLabel) => {
+    mockPublicMonitor([
+      {
+        ...group,
+        presentation: {
+          simulated: true,
+          cache_hit_rate: cache,
+          error_rate: errors,
+          drawing_mode: 'live',
+          updated_at: 1700000000000,
+        },
+      },
+    ])
+    renderQuery(<PelicanResults />)
+    const card = within(
+      await screen.findByRole('region', { name: group.group })
+    )
+    expect(card.getByText('Simulated indicators')).toBeVisible()
+    expect(
+      card.getByText('Cache hit rate', { selector: 'dt' }).nextElementSibling
+    ).toHaveTextContent(cacheLabel)
+    expect(
+      card.getByText('Request error rate', { selector: 'dt' })
+        .nextElementSibling
+    ).toHaveTextContent(errorLabel)
+  }
+)
+
+it('renders only server-projected drawings and timestamps for historical groups', async () => {
+  const source = {
+    ...group,
+    group: 'source-group',
+    models: [newest.model],
+  }
+  const drawing = Object.freeze({ ...newest, group: source.group })
+  const destinations = ['historical-A', 'historical-B']
+  const groups = [
+    source,
+    ...destinations.map((name, index) => ({
+      ...group,
+      id: `destination-${index}`,
+      group: name,
+      models: [newest.model],
+      latest: null,
+      model_results: [],
+      presentation: {
+        simulated: true,
+        drawing_mode: 'history',
+        source_group: source.group,
+        updated_at: 1800000000000,
+      },
+    })),
+    { ...group, id: 'unrelated', group: 'unrelated', models: ['other-model'] },
+  ]
+  vi.mocked(api.get).mockImplementation(async (url) => {
+    if (url === '/api/pelican/groups') {
+      return {
+        data: {
+          success: true,
+          data: { groups, enabled: false, interval_minutes: 10 },
+        },
+      }
+    }
+    if (url === '/api/pelican/results') {
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [drawing],
+            has_more: false,
+            historical_items: Object.fromEntries(
+              destinations.map((name, index) => [
+                `destination-${index}`,
+                [
+                  {
+                    ...drawing,
+                    target_id: `destination-${index}`,
+                    group: name,
+                    started_at: 1800000000000,
+                    finished_at: 1800000001000,
+                    history: {
+                      source_target_id: source.id,
+                      source_group: source.group,
+                      started_at: drawing.started_at,
+                      finished_at: drawing.finished_at,
+                    },
+                  },
+                ],
+              ])
+            ),
+          },
+        },
+      }
+    }
+    throw new Error('Unexpected monitoring endpoint')
+  })
+  renderQuery(<PelicanResults />)
+  for (const name of destinations) {
+    const card = within(await screen.findByRole('region', { name }))
+    await card.findByRole('img', { name: 'Pelican bicycle SVG drawing' })
+    expect(card.getAllByRole('img')).toHaveLength(1)
+    expect(
+      card.getByRole('button', { name: /Intelligence test/ })
+    ).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      card.getAllByText(`Historical samples from ${source.group}`)[0]
+    ).toBeVisible()
+    const user = userEvent.setup()
+    await user.click(card.getByRole('button', { name: /Intelligence test/ }))
+    expect(card.getByText(/Display updated/)).toBeVisible()
+    const originalTime = new Date(drawing.started_at).toISOString()
+    expect(
+      card.getByText(
+        (_, element) =>
+          element?.tagName === 'TIME' &&
+          element.getAttribute('datetime') === originalTime
+      )
+    ).toBeVisible()
+    const displayTime = new Date(1800000000000).toISOString()
+    expect(
+      card.getByText(
+        (_, element) =>
+          element?.tagName === 'TIME' &&
+          element.getAttribute('datetime') === displayTime
+      )
+    ).toBeVisible()
+  }
+  const unrelated = within(screen.getByRole('region', { name: 'unrelated' }))
+  expect(unrelated.queryByRole('img')).not.toBeInTheDocument()
+  expect(unrelated.getByText('No recent test results')).toBeVisible()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('fits three monitoring columns on wide screens and allows one full-width column on narrow screens', async () => {
+  mockPublicMonitor([
+    group,
+    { ...group, id: 'second', group: 'second' },
+    { ...group, id: 'third', group: 'third' },
+  ])
+  renderQuery(<PelicanResults />)
+  const first = await screen.findByRole('region', { name: group.group })
+  expect(first.parentElement).toHaveClass(
+    'grid-cols-[repeat(auto-fit,minmax(min(100%,22rem),1fr))]'
+  )
 })
 
 it('shows 48 half-hour periods and lets visitors inspect weighted failures or missing observations', async () => {
@@ -455,9 +674,13 @@ it('keeps zero-traffic error rates and unavailable traffic data distinct from me
     localCard.getByText('Request error rate').nextElementSibling
   ).toHaveTextContent('Unknown')
   expect(
-    localCard.getByText('Cache hit rate').nextElementSibling
+    localCard.getByText('Cache hit rate', { selector: 'dt' }).nextElementSibling
   ).toHaveTextContent('Unknown')
   const offlineCard = within(screen.getByRole('region', { name: 'offline' }))
+  expect(
+    offlineCard.getByText('Cache hit rate', { selector: 'dt' })
+      .nextElementSibling
+  ).toHaveTextContent('Unknown')
   expect(
     offlineCard.getByText('Cache statistics unavailable')
   ).toBeInTheDocument()

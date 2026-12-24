@@ -198,16 +198,28 @@ func InitOptionMap() {
 func loadOptionsFromDatabase() {
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
+	passkeyOptionMutex.Lock()
+	defer passkeyOptionMutex.Unlock()
+	options, err := AllOption()
+	if err != nil {
+		common.SysError("failed to load options from database: " + err.Error())
+		return
+	}
 	defer func() {
 		if err := refreshRequestPolicySnapshot(); err != nil {
 			common.SysError("invalid request policy: " + err.Error())
 		}
 	}()
-	passkeyOptionMutex.Lock()
-	defer passkeyOptionMutex.Unlock()
-	options, _ := AllOption()
 	passkeyOptions := make(map[string]string)
+	hasFirstEventCanary := false
 	for _, option := range options {
+		if option.Key == ResponsesFirstEventCanaryOptionKey {
+			hasFirstEventCanary = true
+			if _, err := parseResponsesFirstEventCanary(option.Value); err != nil {
+				common.SysError("ignoring invalid first-event canary option: " + err.Error())
+				continue
+			}
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
@@ -216,6 +228,11 @@ func loadOptionsFromDatabase() {
 		if err != nil {
 			common.SysLog("failed to update option map: " + err.Error())
 		}
+	}
+	if !hasFirstEventCanary {
+		common.OptionMapRWMutex.Lock()
+		delete(common.OptionMap, ResponsesFirstEventCanaryOptionKey)
+		common.OptionMapRWMutex.Unlock()
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
 }

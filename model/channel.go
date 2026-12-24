@@ -996,6 +996,13 @@ func (channel *Channel) ValidateSettings() error {
 			return err
 		}
 	}
+	if channelParams.CacheWriteBillingGroups != nil {
+		for _, group := range *channelParams.CacheWriteBillingGroups {
+			if group == "" || group != strings.TrimSpace(group) {
+				return fmt.Errorf("cache_write_billing_groups must contain nonempty, trimmed group names")
+			}
+		}
+	}
 	if channelParams.BalanceSystem != "" && channelParams.BalanceSystem != "newapi" && channelParams.BalanceSystem != "sub2api" {
 		return fmt.Errorf("invalid balance_system")
 	}

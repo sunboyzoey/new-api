@@ -1176,6 +1176,8 @@ function ProviderGroupPricingSection(
             priceRate: props.priceRate,
             usdExchangeRate: props.usdExchangeRate,
             groupRatioMultiplier: ratio,
+            freeCacheWrites:
+              props.model.cache_write_free_groups?.includes(group),
             usageSchema: props.model.billing_usage_schema,
           }),
         ] as const

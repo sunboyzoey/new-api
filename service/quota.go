@@ -288,11 +288,21 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 
 	var tieredUsedVars map[string]bool
+	var reportedWrites, freeWrites int
+	var writeBilling string
+	if relayInfo.ChannelMeta != nil && relayInfo.ChannelSetting.CacheWriteBillingGroups != nil {
+		reportedUsage := effectiveBillingUsage(usage)
+		if usageSemanticFromUsage(relayInfo, reportedUsage) == dto.BillingUsageSemanticOpenAI {
+			reportedWrites = reportedUsage.PromptTokensDetails.CacheCreationTokensTotal()
+			usage, freeWrites, writeBilling = groupBillingUsage(relayInfo, reportedUsage)
+		}
+	}
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 		tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 	}
 	var tieredResult *billingexpr.TieredResult
-	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, BuildTieredTokenParams(usage, false, tieredUsedVars))
+	tieredTokens := BuildTieredTokenParams(usage, false, tieredUsedVars)
+	tieredOk, tieredQuota, tieredRes := settleTieredCacheWriteUsage(relayInfo, tieredTokens, freeWrites)
 	if tieredOk {
 		tieredResult = tieredRes
 	}
@@ -318,7 +328,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 
 	quotaInfo := QuotaInfo{
 		InputDetails: TokenDetails{
-			TextTokens:  textInputTokens,
+			TextTokens:  textInputTokens - min(max(textInputTokens, 0), freeWrites),
 			AudioTokens: audioInputTokens,
 		},
 		OutputDetails: TokenDetails{
@@ -369,6 +379,17 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	if writeBilling != "" {
+		other.SetPublic("cache_write_tokens", reportedWrites)
+		other.SetPublic("cache_tokens", usage.PromptTokensDetails.CachedTokens)
+		other.SetPublic("cache_write_billing", writeBilling)
+		if writeBilling == "model" && tieredUsedVars["cc"] {
+			other.SetPublic("cache_creation_tokens", reportedWrites)
+		}
+	}
+	if freeWrites > 0 {
+		other.SetPublic("free_cache_write_tokens", freeWrites)
+	}
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}

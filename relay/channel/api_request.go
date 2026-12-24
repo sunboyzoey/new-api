@@ -443,7 +443,9 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	// Probes and native failover attempts stop their upstream work with the caller.
-	if (info != nil && info.IsChannelTest) || common2.GetContextKeyBool(c, appconstant.ContextKeyResponsesChannelFailover) {
+	if info != nil && info.ResponsesFirstEventDeadline != nil {
+		req = req.WithContext(info.ResponsesFirstEventDeadline.Context)
+	} else if (info != nil && (info.IsChannelTest || info.EarlyResponses != nil)) || common2.GetContextKeyBool(c, appconstant.ContextKeyResponsesChannelFailover) {
 		req = req.WithContext(c.Request.Context())
 	}
 
@@ -476,6 +478,13 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		resp, err = relayClient.Do(req)
 	} else {
 		resp, err = doEarlyResponsesRequest(c, &relayClient, req, info)
+	}
+	// A client may disconnect after CPA selected a credential and returned headers.
+	// Keep its request UUID in the internal log even if this attempt then fails.
+	if resp != nil {
+		if id := upstreamCPARequestID(resp.Header); id != "" {
+			logger.LogInfo(c, fmt.Sprintf("upstream_cpa_trace channel_id=%d attempt=%d cpa_request_id=%s", info.GetChannelID(), info.RetryIndex+1, id))
+		}
 	}
 	if err != nil {
 		var downstreamErr *types.NewAPIError
@@ -561,7 +570,7 @@ func newTaskAPIRequest(c *gin.Context, fullRequestURL string, requestBody io.Rea
 // The network goroutine never touches Gin, relay state or the downstream writer.
 // Header waiting and scanning own the acknowledgment timer sequentially.
 func doEarlyResponsesRequest(c *gin.Context, client *http.Client, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
-	ctx, cancel := context.WithCancel(c.Request.Context())
+	ctx, cancel := context.WithCancel(req.Context())
 	req = req.WithContext(ctx)
 	type result struct {
 		response *http.Response
@@ -592,7 +601,7 @@ func doEarlyResponsesRequest(c *gin.Context, client *http.Client, req *http.Requ
 				if r.response != nil && r.response.Body != nil {
 					_ = r.response.Body.Close()
 				}
-				return nil, err
+				return r.response, err
 			}
 		case <-ctx.Done():
 			cancel()
@@ -600,7 +609,7 @@ func doEarlyResponsesRequest(c *gin.Context, client *http.Client, req *http.Requ
 			if r.response != nil && r.response.Body != nil {
 				_ = r.response.Body.Close()
 			}
-			return nil, ctx.Err()
+			return r.response, ctx.Err()
 		}
 	}
 }

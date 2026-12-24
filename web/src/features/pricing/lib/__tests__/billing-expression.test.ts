@@ -51,12 +51,29 @@ const extras: ExtraTokenValues = {
   cacheReadTokens: 100,
   cacheCreateTokens: 0,
   cacheCreate1hTokens: 0,
+  cacheCreate12hTokens: 0,
   imageTokens: 0,
   imageOutputTokens: 0,
   imageCacheTokens: 0,
   audioInputTokens: 0,
   audioOutputTokens: 0,
 }
+
+test('12-hour cache writes count toward context length and retain their own tier price', () => {
+  const source =
+    'len <= 100 ? tier("short", cc * 2 + cc12h * 4) : tier("long", cc * 3 + cc12h * 6)'
+  const document = parseVisualBillingDocument(source)
+  assert(document)
+  expect(serializeVisualBillingDocument(document)).toEqual({ ok: true, source })
+  expect(
+    evalExprLocally(source, 80, 0, {
+      ...extras,
+      cacheReadTokens: 0,
+      cacheCreateTokens: 10,
+      cacheCreate12hTokens: 20,
+    })
+  ).toMatchObject({ matchedTier: 'long', cost: 150, error: null })
+})
 
 test('evaluates and round-trips separate image cache prices including an explicit zero', () => {
   const source =
